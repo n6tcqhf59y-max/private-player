@@ -48,6 +48,14 @@ const PRESENTED = new Set(["share-resolved", "share-aborted", "download-triggere
  * 多个视频在系统接受时一次分享全部文件。
  * 系统不接受时改为逐个导出，不打包。
  */
+/**
+ * 只把文件交给系统分享。
+ * iPhone 存到「文件」时，会把 share 的 title 或 text 另存成一个「文本」。
+ */
+export function shareFilesPayload(files) {
+  return { files };
+}
+
 export function chooseExportBundle(count, canShareMany) {
   const n = Number(count) || 0;
   if (n <= 1) return "file";

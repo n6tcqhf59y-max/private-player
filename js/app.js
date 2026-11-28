@@ -81,6 +81,7 @@ import {
   EXPORT_DONE_LABEL,
   chooseExportBundle,
   exportFlowFinished,
+  shareFilesPayload,
   uniqueExportIds,
 } from "./export.js";
 import { IMPORT_SOURCE_TIP, IMPORT_SUCCESS_TITLE, shouldShowImportSourceTip } from "./import-tip.js";
@@ -1558,10 +1559,7 @@ async function handoffPlainExport(gen) {
   let failed = null;
   try {
     if (canShareFiles(files)) {
-      await navigator.share({
-        files,
-        title: files.length === 1 ? files[0].name : "gitbb",
-      });
+      await navigator.share(shareFilesPayload(files));
       outcome = "share-resolved";
     } else {
       triggerPlainDownload(exp, files[0]);
@@ -1939,7 +1937,7 @@ async function exportBackup() {
     hideProgress();
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
       try {
-        await navigator.share({ files: [file], title: name });
+        await navigator.share(shareFilesPayload([file]));
         toast("请把备份存到你自己的「文件」或网盘");
         return;
       } catch (err) {
