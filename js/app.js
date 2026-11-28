@@ -79,7 +79,12 @@ import {
   shouldSuppressAutoLock,
   uniqueExportIds,
 } from "./export.js";
-import { IDLE_LOCK_MS, shouldArmIdleLock, shouldLockOnBackground } from "./lock-policy.js";
+import {
+  IDLE_LOCK_MS,
+  remainingIdleMs,
+  shouldArmIdleLock,
+  shouldLockForIdle,
+} from "./lock-policy.js";
 import {
   RATE_PRESETS,
   SKIP_SECONDS,
@@ -122,6 +127,7 @@ const state = {
   selected: new Set(),
   exportBatch: null,
   playbackRate: 1,
+  lastActivityAt: 0,
   recoveryRecord: null,
   pinFails: 0,
   recoveryGuard: clearRecoveryGuard(),
@@ -317,25 +323,43 @@ function clearIdleTimer() {
   }
 }
 
-function playbackFlags() {
+function playbackFlags(now = Date.now()) {
   const playing = state.currentView === "view-player" && !$("playerVideo").paused;
   return {
     unlocked: state.unlocked,
     shareActive: state.exportShareActive,
     busy: state.busy,
-    lockOnBackground: state.settings.lockOnBackground !== false,
     view: playing ? "player" : "other",
     paused: !playing,
+    lastActivityAt: state.lastActivityAt,
+    now,
   };
+}
+
+function armIdleTimer() {
+  clearIdleTimer();
+  const now = Date.now();
+  const flags = playbackFlags(now);
+  if (!shouldArmIdleLock(flags)) return;
+  if (shouldLockForIdle(flags)) {
+    lock("闲置超时");
+    return;
+  }
+  const remain = remainingIdleMs(state.lastActivityAt, now);
+  state.idleTimer = setTimeout(() => {
+    if (shouldLockForIdle(playbackFlags(Date.now()))) lock("闲置超时");
+  }, remain);
 }
 
 function bumpActivity() {
   if (!state.unlocked) return;
-  clearIdleTimer();
-  if (!shouldArmIdleLock(playbackFlags())) return;
-  state.idleTimer = setTimeout(() => {
-    if (canAutoLock() && shouldArmIdleLock(playbackFlags())) lock("闲置超时");
-  }, IDLE_LOCK_MS);
+  state.lastActivityAt = Date.now();
+  armIdleTimer();
+}
+
+function resumeIdleClock() {
+  if (!state.unlocked) return;
+  armIdleTimer();
 }
 
 async function lock(_reason) {
@@ -2348,24 +2372,24 @@ function bindEvents() {
   document.addEventListener("pointerdown", bumpActivity, { passive: true });
   document.addEventListener("keydown", bumpActivity);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden && shouldLockOnBackground(playbackFlags())) {
-      lock("进入后台");
-    } else if (document.hidden && !state.unlocked && (state.dekBytes || state.pendingPin)) {
-      dropKeys();
-      state.pendingPin = null;
-      if (state.vaultRecord && (state.pinFails || 0) >= PIN_FAILS_BEFORE_RECOVERY && state.recoveryRecord?.question) {
-        showSecret("recover");
-      } else if (!state.vaultRecord) {
-        showGate("setup-choose");
-      } else {
-        showGate("unlock");
+    if (document.hidden) {
+      if (!state.unlocked && (state.dekBytes || state.pendingPin)) {
+        dropKeys();
+        state.pendingPin = null;
+        if (state.vaultRecord && (state.pinFails || 0) >= PIN_FAILS_BEFORE_RECOVERY && state.recoveryRecord?.question) {
+          showSecret("recover");
+        } else if (!state.vaultRecord) {
+          showGate("setup-choose");
+        } else {
+          showGate("unlock");
+        }
       }
-    } else if (!document.hidden && state.currentView === "view-player" && !$("playerVideo").paused) {
+      return;
+    }
+    resumeIdleClock();
+    if (state.currentView === "view-player" && !$("playerVideo").paused) {
       tryWakeLock();
     }
-  });
-  window.addEventListener("pagehide", () => {
-    if (shouldLockOnBackground(playbackFlags())) lock("页面隐藏");
   });
   $("overlay").addEventListener("click", (ev) => {
     if (ev.target !== $("overlay")) return;

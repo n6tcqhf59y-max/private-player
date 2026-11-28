@@ -258,8 +258,8 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v6/);
-    assert.doesNotMatch(sw, /gitbb-v5/);
+    assert.match(sw, /gitbb-v7/);
+    assert.doesNotMatch(sw, /gitbb-v6/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);
     assert.match(sw, /networkFirst/);
