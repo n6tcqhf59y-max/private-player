@@ -28,10 +28,10 @@ import {
   replayExport,
   chooseExportBundle,
   idsRemovedOnPresentation,
+  remainingAfterStop,
   shouldSuppressAutoLock,
   uniqueExportIds,
 } from "../js/export.js";
-import { buildStoredZip, readStoredZipNames } from "../js/zip-store.js";
 
 const root = new URL("..", import.meta.url);
 
@@ -145,25 +145,20 @@ describe("导出流程", () => {
     assert.equal(chooseExportBundle(1, true), "file");
     assert.equal(chooseExportBundle(1, false), "file");
     assert.equal(chooseExportBundle(5, true), "files");
-    assert.equal(chooseExportBundle(5, false), "zip");
+    assert.equal(chooseExportBundle(5, false), "sequential");
+    assert.deepEqual(idsRemovedOnPresentation(ids, "share-resolved", "v2"), ["v2"]);
+    assert.deepEqual(remainingAfterStop(ids, 1), ["v2", "v3"]);
+    assert.deepEqual(remainingAfterStop(ids, 0), ids);
     const app = readRoot("js/app.js");
+    const sw = readRoot("sw.js");
     assert.match(app, /chooseExportBundle/);
+    assert.match(app, /EXPORT_APPLE_LIMIT_NOTE/);
+    assert.match(readRoot("js/export.js"), /因苹果系统限制，无法一次性导出完毕，请逐个确认导出/);
     assert.equal(app.includes("armExportItem"), false);
-    assert.equal(app.includes("一个接一个"), false);
-  });
-
-  it("多个视频打成一个不压缩的 zip，单个文件名不会被包进去", () => {
-    const first = new TextEncoder().encode("one-video");
-    const second = new TextEncoder().encode("two-video");
-    const zip = buildStoredZip([
-      { name: "甲.mp4", data: first },
-      { name: "甲.mp4", data: second },
-    ]);
-    assert.deepEqual(readStoredZipNames(zip), ["甲.mp4", "甲-2.mp4"]);
-    const text = new TextDecoder().decode(zip);
-    assert.ok(text.includes("one-video"));
-    assert.ok(text.includes("two-video"));
-    assert.equal(chooseExportBundle(1, false) === "zip", false);
+    assert.equal(app.includes("buildStoredZip"), false);
+    assert.equal(app.includes("zip-store"), false);
+    assert.equal(sw.includes("zip-store"), false);
+    assert.equal(chooseExportBundle(1, false) === "sequential", false);
   });
 
   it("分享面板打开之前取消、失败或锁定都不会移除", () => {
@@ -244,7 +239,7 @@ describe("文件名与说明", () => {
     assert.ok(readme.includes("系统分享面板一旦打开"));
     assert.ok(!readme.includes("已经保存成功"));
     assert.ok(app.includes('performDelete(item, "library")'));
-    assert.ok(app.includes('performDelete(item, "export")'));
+    assert.ok(app.includes('performDelete(entry.item, "export")'));
     assert.deepEqual(
       [...app.matchAll(/deleteEncryptedVideo\(([^)]*)\)/g)].map((match) => match[1]),
       ["item.id", "id"]
@@ -292,8 +287,8 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v8/);
-    assert.doesNotMatch(sw, /gitbb-v7/);
+    assert.match(sw, /gitbb-v9/);
+    assert.doesNotMatch(sw, /gitbb-v8/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);
     assert.match(sw, /networkFirst/);
