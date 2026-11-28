@@ -29,6 +29,7 @@ import {
   EXPORT_DONE_LABEL,
   chooseExportBundle,
   exportFlowFinished,
+  shareFilesPayload,
   idsRemovedOnPresentation,
   remainingAfterStop,
   shouldSuppressAutoLock,
@@ -169,6 +170,17 @@ describe("导出流程", () => {
     assert.equal(exportFlowFinished("file", 0, 1), true);
     assert.match(app, /showExportDoneSheet/);
     assert.match(app, /exportFlowFinished/);
+    const payload = shareFilesPayload([{ name: "a.mp4" }, { name: "b.mp4" }]);
+    assert.deepEqual(Object.keys(payload), ["files"]);
+    assert.equal("title" in payload, false);
+    assert.equal("text" in payload, false);
+    assert.equal("url" in payload, false);
+    assert.equal(payload.files.length, 2);
+    const shares = app.match(/navigator\.share\([^)]*\)/g) || [];
+    assert.equal(shares.length, 2);
+    assert.ok(shares.every((call) => call.includes("shareFilesPayload")));
+    assert.equal(app.includes('title: "gitbb"'), false);
+    assert.equal(app.includes("title: files.length"), false);
   });
 
   it("分享面板打开之前取消、失败或锁定都不会移除", () => {
@@ -297,8 +309,8 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v12/);
-    assert.doesNotMatch(sw, /gitbb-v11/);
+    assert.match(sw, /gitbb-v13/);
+    assert.doesNotMatch(sw, /gitbb-v12/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);
     assert.match(sw, /networkFirst/);
