@@ -26,9 +26,12 @@ import {
   exportFileName,
   plainUrlRevokeDelayMs,
   replayExport,
+  chooseExportBundle,
+  idsRemovedOnPresentation,
   shouldSuppressAutoLock,
   uniqueExportIds,
 } from "../js/export.js";
+import { buildStoredZip, readStoredZipNames } from "../js/zip-store.js";
 
 const root = new URL("..", import.meta.url);
 
@@ -130,6 +133,37 @@ describe("导出流程", () => {
 
   it("多个 id 会去重并保持顺序", () => {
     assert.deepEqual(uniqueExportIds(["b", "a", "b", "", null, "a", "c"]), ["b", "a", "c"]);
+  });
+
+  it("多个文件只呈现一次分享，呈现之后一起移除；呈现前取消不移除", () => {
+    const ids = ["v1", "v2", "v3"];
+    assert.deepEqual(idsRemovedOnPresentation(ids, "share-resolved"), ids);
+    assert.deepEqual(idsRemovedOnPresentation(ids, "share-aborted"), ids);
+    assert.deepEqual(idsRemovedOnPresentation(ids, "download-triggered"), ids);
+    assert.deepEqual(idsRemovedOnPresentation(ids, "cancel"), []);
+    assert.deepEqual(idsRemovedOnPresentation(ids, "share-failed"), []);
+    assert.equal(chooseExportBundle(1, true), "file");
+    assert.equal(chooseExportBundle(1, false), "file");
+    assert.equal(chooseExportBundle(5, true), "files");
+    assert.equal(chooseExportBundle(5, false), "zip");
+    const app = readRoot("js/app.js");
+    assert.match(app, /chooseExportBundle/);
+    assert.equal(app.includes("armExportItem"), false);
+    assert.equal(app.includes("一个接一个"), false);
+  });
+
+  it("多个视频打成一个不压缩的 zip，单个文件名不会被包进去", () => {
+    const first = new TextEncoder().encode("one-video");
+    const second = new TextEncoder().encode("two-video");
+    const zip = buildStoredZip([
+      { name: "甲.mp4", data: first },
+      { name: "甲.mp4", data: second },
+    ]);
+    assert.deepEqual(readStoredZipNames(zip), ["甲.mp4", "甲-2.mp4"]);
+    const text = new TextDecoder().decode(zip);
+    assert.ok(text.includes("one-video"));
+    assert.ok(text.includes("two-video"));
+    assert.equal(chooseExportBundle(1, false) === "zip", false);
   });
 
   it("分享面板打开之前取消、失败或锁定都不会移除", () => {
@@ -258,8 +292,8 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v7/);
-    assert.doesNotMatch(sw, /gitbb-v6/);
+    assert.match(sw, /gitbb-v8/);
+    assert.doesNotMatch(sw, /gitbb-v7/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);
     assert.match(sw, /networkFirst/);
