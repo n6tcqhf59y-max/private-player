@@ -5,10 +5,12 @@ import { describe, it } from "node:test";
 import { PBKDF2_ITERATIONS, PVID_MAGIC } from "../js/crypto.js";
 import {
   IDLE_LOCK_MS,
+  idleElapsedMs,
   normalizeIdleLockMs,
   playbackInProgress,
+  remainingIdleMs,
   shouldArmIdleLock,
-  shouldLockOnBackground,
+  shouldLockForIdle,
 } from "../js/lock-policy.js";
 import {
   MAX_RATE,
@@ -31,23 +33,36 @@ describe("10 分钟锁定", () => {
     assert.equal(normalizeIdleLockMs(120_000), IDLE_LOCK_MS);
     assert.equal(normalizeIdleLockMs(0), IDLE_LOCK_MS);
     assert.equal(defaultSettings().autoLockMs, IDLE_LOCK_MS);
+    const now = 1_700_000_000_000;
     const playing = {
       unlocked: true,
       shareActive: false,
       busy: 0,
-      lockOnBackground: true,
       view: "player",
       paused: false,
+      lastActivityAt: now - 30 * 60 * 1000,
+      now,
     };
     assert.equal(playbackInProgress(playing), true);
     assert.equal(shouldArmIdleLock(playing), false);
-    assert.equal(shouldLockOnBackground(playing), false);
-    const paused = { ...playing, paused: true };
+    assert.equal(shouldLockForIdle(playing), false);
+    const paused = { ...playing, paused: true, view: "other" };
     assert.equal(shouldArmIdleLock(paused), true);
-    assert.equal(shouldLockOnBackground(paused), true);
+    assert.equal(shouldLockForIdle({ ...paused, lastActivityAt: now - 9 * 60 * 1000 }), false);
+    assert.equal(shouldLockForIdle({ ...paused, lastActivityAt: now - IDLE_LOCK_MS }), true);
+    assert.equal(shouldLockForIdle({ ...paused, lastActivityAt: now - IDLE_LOCK_MS - 1 }), true);
+    assert.equal(shouldLockForIdle({ ...paused, shareActive: true, lastActivityAt: now - 30 * 60 * 1000 }), false);
     assert.equal(shouldArmIdleLock({ ...paused, shareActive: true }), false);
-    assert.equal(shouldLockOnBackground({ ...paused, shareActive: true }), false);
     assert.equal(shouldArmIdleLock({ ...paused, busy: 1 }), false);
+    assert.equal(shouldLockForIdle({ ...paused, busy: 1, lastActivityAt: now - 30 * 60 * 1000 }), false);
+    assert.equal(idleElapsedMs(now - 5 * 60 * 1000, now), 5 * 60 * 1000);
+    assert.equal(remainingIdleMs(now - 2 * 60 * 1000, now), IDLE_LOCK_MS - 2 * 60 * 1000);
+    const app = readFileSync(new URL("js/app.js", root), "utf8");
+    assert.match(app, /resumeIdleClock/);
+    assert.match(app, /shouldLockForIdle/);
+    assert.equal(app.includes("pagehide"), false);
+    assert.equal(app.includes("进入后台"), false);
+    assert.equal(app.includes("shouldLockOnBackground"), false);
   });
 });
 
