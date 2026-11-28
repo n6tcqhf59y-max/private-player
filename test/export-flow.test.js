@@ -26,7 +26,9 @@ import {
   exportFileName,
   plainUrlRevokeDelayMs,
   replayExport,
+  EXPORT_DONE_LABEL,
   chooseExportBundle,
+  exportFlowFinished,
   idsRemovedOnPresentation,
   remainingAfterStop,
   shouldSuppressAutoLock,
@@ -159,6 +161,14 @@ describe("导出流程", () => {
     assert.equal(app.includes("zip-store"), false);
     assert.equal(sw.includes("zip-store"), false);
     assert.equal(chooseExportBundle(1, false) === "sequential", false);
+    assert.equal(EXPORT_DONE_LABEL, "导出完毕");
+    assert.equal(exportFlowFinished("sequential", 0, 3), false);
+    assert.equal(exportFlowFinished("sequential", 1, 3), false);
+    assert.equal(exportFlowFinished("sequential", 2, 3), true);
+    assert.equal(exportFlowFinished("files", 0, 5), true);
+    assert.equal(exportFlowFinished("file", 0, 1), true);
+    assert.match(app, /showExportDoneSheet/);
+    assert.match(app, /exportFlowFinished/);
   });
 
   it("分享面板打开之前取消、失败或锁定都不会移除", () => {
@@ -287,8 +297,8 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v10/);
-    assert.doesNotMatch(sw, /gitbb-v9/);
+    assert.match(sw, /gitbb-v11/);
+    assert.doesNotMatch(sw, /gitbb-v10/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);
     assert.match(sw, /networkFirst/);

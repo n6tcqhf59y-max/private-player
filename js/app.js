@@ -78,7 +78,9 @@ import {
   plainUrlRevokeDelayMs,
   shouldSuppressAutoLock,
   EXPORT_APPLE_LIMIT_NOTE,
+  EXPORT_DONE_LABEL,
   chooseExportBundle,
+  exportFlowFinished,
   uniqueExportIds,
 } from "./export.js";
 import { canDeselectAll, canSelectAll, deselectAll, selectAll, selectedVideos } from "./selection.js";
@@ -1606,7 +1608,7 @@ async function removePresentedExport(gen) {
       return;
     }
   }
-  if (exp.mode === "sequential" && exp.index + 1 < exp.entries.length) {
+  if (!exportFlowFinished(exp.mode, exp.index, exp.entries.length)) {
     const next = exp.index + 1;
     exp.index = next;
     exp.downloadTriggered = false;
@@ -1618,7 +1620,28 @@ async function removePresentedExport(gen) {
   state.plainExport = null;
   state.exportBatch = null;
   state.exportGen += 1;
+  showExportDoneSheet();
   if (removed > 1) toast(`已从 gitbb 移除 ${removed} 个`);
+}
+
+function showExportDoneSheet() {
+  const wrap = document.createElement("div");
+  const lead = document.createElement("p");
+  lead.textContent = EXPORT_DONE_LABEL;
+  wrap.append(lead);
+  openSheet({
+    title: EXPORT_DONE_LABEL,
+    body: wrap,
+    actions: [
+      {
+        label: "确定",
+        className: "btn-primary",
+        onClick: () => {
+          if (state.unlocked) showView("view-library");
+        },
+      },
+    ],
+  });
 }
 
 function openExportHelp() {

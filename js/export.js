@@ -68,6 +68,16 @@ export function remainingAfterStop(ids, doneCount) {
   return list.slice(Math.min(done, list.length));
 }
 
+export const EXPORT_DONE_LABEL = "导出完毕";
+
+/** 逐个导出还没到最后一个时，不要显示完成。一次分享或单个文件在面板打开后即完成。 */
+export function exportFlowFinished(mode, index, total) {
+  const count = Number(total) || 0;
+  if (count < 1) return false;
+  if (mode === "sequential") return Number(index) + 1 >= count;
+  return mode === "file" || mode === "files";
+}
+
 export function uniqueExportIds(ids) {
   const out = [];
   const seen = new Set();
