@@ -81,6 +81,7 @@ import {
   chooseExportBundle,
   uniqueExportIds,
 } from "./export.js";
+import { canDeselectAll, canSelectAll, deselectAll, selectAll, selectedVideos } from "./selection.js";
 import {
   IDLE_LOCK_MS,
   remainingIdleMs,
@@ -1193,6 +1194,24 @@ function updateSelectBar() {
   button.textContent = state.selecting ? "取消" : "选择";
   const exportBtn = $("btn-export-selected");
   if (exportBtn) exportBtn.disabled = state.selected.size === 0;
+  const allBtn = $("btn-select-all");
+  const noneBtn = $("btn-select-none");
+  if (allBtn) allBtn.disabled = !canSelectAll(state.catalog.videos);
+  if (noneBtn) noneBtn.disabled = !canDeselectAll(state.selected);
+}
+
+function selectEveryVideo() {
+  if (!canSelectAll(state.catalog.videos)) return;
+  state.selected = selectAll(state.catalog.videos);
+  updateSelectBar();
+  renderLibrary();
+}
+
+function clearEveryVideo() {
+  if (!canDeselectAll(state.selected)) return;
+  state.selected = deselectAll();
+  updateSelectBar();
+  renderLibrary();
 }
 
 function exitSelectMode() {
@@ -2330,8 +2349,10 @@ function bindEvents() {
     }
   });
   $("btn-select-done").addEventListener("click", exitSelectMode);
+  $("btn-select-all").addEventListener("click", selectEveryVideo);
+  $("btn-select-none").addEventListener("click", clearEveryVideo);
   $("btn-export-selected").addEventListener("click", () => {
-    const items = state.catalog.videos.filter((video) => state.selected.has(video.id));
+    const items = selectedVideos(state.catalog.videos, state.selected);
     if (!items.length) {
       toast("先选择文件");
       return;
