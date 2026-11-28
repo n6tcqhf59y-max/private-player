@@ -6,7 +6,7 @@
  * - 系统分享面板打开，或下载被触发，才表示导出流程已经摆出来。
  * - 流程摆出来之后立刻移除资料库里的加密副本，不再询问是否保存成功。
  * - 在分享面板打开之前取消、解密失败、分享面板没能打开、或锁定，都不移除。
- * 多个文件只打开一次系统分享。系统若不能同时接收多个视频，就打成一个不压缩的 zip。
+ * 多个文件能一次分享就一次分享。系统不能一次接收时，改为逐个确认导出，不打包。
  * 本模块不访问网络，也不读取任何真实视频。
  */
 
@@ -16,14 +16,14 @@ export const PLAIN_EXPORT_WARNING =
 export const EXPORT_REMOVE_NOTE =
   "系统分享面板一旦打开，这次导出的文件会立刻从 gitbb 里移除，即使你在面板里取消也一样。";
 
-export const EXPORT_ARCHIVE_NOTE =
-  "多个视频会先试着放进同一次系统分享。如果系统不能同时接收多个视频，就打成一个压缩包，仍然只点一次保存。压缩包里是未加密原视频。只导出一个视频时，不会打成压缩包。";
+export const EXPORT_APPLE_LIMIT_NOTE =
+  "因苹果系统限制，无法一次性导出完毕，请逐个确认导出。";
 
 export const EXPORT_HELP_PARAGRAPHS = [
   "点右上角「选择」，勾选一个或多个文件，再点「解密导出」。也可以在单个文件的删除框里点「解密导出」。",
   "确认导出之前会先说明这是未加密原视频，并且分享面板打开后会从 gitbb 里移除。",
-  "点「解密导出」后，会先在这台设备上解密，再请你点一次「保存到系统…」。选中的视频都在这一次里，不用每个再点一次。",
-  EXPORT_ARCHIVE_NOTE,
+  "如果系统能一次接收选中的视频，点一次「保存到系统…」就会全部交出去。",
+  EXPORT_APPLE_LIMIT_NOTE,
   "请在系统分享里把文件存到「文件」、相册，或你自己的网盘。gitbb 不会把视频上传到开发者的服务器。网页应用不能直接写回原来的相册或文件夹。",
   `${PLAIN_EXPORT_WARNING}拿到该文件的人无需路径或面容即可播放。`,
   EXPORT_REMOVE_NOTE,
@@ -45,18 +45,27 @@ const PRESENTED = new Set(["share-resolved", "share-aborted", "download-triggere
 
 /**
  * 一个视频直接分享原文件。
- * 多个视频在系统接受时一次分享全部文件，否则打成一个 zip，仍然只分享一次。
+ * 多个视频在系统接受时一次分享全部文件。
+ * 系统不接受时改为逐个导出，不打包。
  */
 export function chooseExportBundle(count, canShareMany) {
   const n = Number(count) || 0;
   if (n <= 1) return "file";
   if (canShareMany === true) return "files";
-  return "zip";
+  return "sequential";
 }
 
-export function idsRemovedOnPresentation(ids, outcome) {
+export function idsRemovedOnPresentation(ids, outcome, onlyId) {
   if (!PRESENTED.has(outcome)) return [];
-  return uniqueExportIds(ids);
+  const list = uniqueExportIds(ids);
+  if (typeof onlyId !== "string") return list;
+  return list.includes(onlyId) ? [onlyId] : [];
+}
+
+export function remainingAfterStop(ids, doneCount) {
+  const list = uniqueExportIds(ids);
+  const done = Math.max(0, Number(doneCount) || 0);
+  return list.slice(Math.min(done, list.length));
 }
 
 export function uniqueExportIds(ids) {

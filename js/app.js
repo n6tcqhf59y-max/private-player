@@ -77,10 +77,10 @@ import {
   exportFileName,
   plainUrlRevokeDelayMs,
   shouldSuppressAutoLock,
+  EXPORT_APPLE_LIMIT_NOTE,
   chooseExportBundle,
   uniqueExportIds,
 } from "./export.js";
-import { buildStoredZip } from "./zip-store.js";
 import {
   IDLE_LOCK_MS,
   remainingIdleMs,
@@ -1165,8 +1165,8 @@ function plainExportWarningBody(items) {
   const lead = document.createElement("p");
   lead.textContent =
     list.length > 1
-      ? `将只在这台设备上解密这 ${list.length} 个文件（${names}），然后只打开一次系统分享。如果系统不能同时接收多个视频，会打成一个压缩包，仍然只点一次保存。不会上传，也不能直接写回原来的相册或文件夹。`
-      : `将只在这台设备上把「${names}」解密成原视频，再交给系统分享。不会打成压缩包。不会上传，也不能直接写回原来的相册或文件夹。`;
+      ? `将只在这台设备上解密这 ${list.length} 个文件（${names}）。系统若能一次接收，就只打开一次分享；否则${EXPORT_APPLE_LIMIT_NOTE}不会上传，也不能直接写回原来的相册或文件夹。`
+      : `将只在这台设备上把「${names}」解密成原视频，再交给系统分享。不会上传，也不能直接写回原来的相册或文件夹。`;
   const warn = document.createElement("p");
   warn.className = "alert alert-danger";
   warn.textContent = PLAIN_EXPORT_WARNING;
@@ -1268,7 +1268,8 @@ async function performDelete(item, cause) {
     state.catalog.videos = state.catalog.videos.filter((video) => video.id !== item.id);
     await persistCatalog();
     renderLibrary();
-    if (cause !== "export" || !state.exportBatch || state.exportBatch.ids.length < 2) {
+    const oneAtATime = state.plainExport?.mode === "sequential" || !state.exportBatch || state.exportBatch.ids.length < 2;
+    if (cause !== "export" || oneAtATime) {
       toast(cause === "export" ? "已从 gitbb 移除" : "已删除");
     }
     return true;
@@ -1320,6 +1321,13 @@ function startPlainExport(items) {
   });
 }
 
+function probeShareFiles(items) {
+  return items.map((item) => {
+    const mime = exportContentType(item.name, item.mime);
+    return new File([new Uint8Array([0])], exportFileName(item.name, mime), { type: mime });
+  });
+}
+
 async function decryptExportBatch() {
   const ids = state.exportBatch?.ids || [];
   const items = ids
@@ -1329,102 +1337,128 @@ async function decryptExportBatch() {
     abortPlainExport("lock");
     return;
   }
+  const canMany = items.length > 1 && canShareFiles(probeShareFiles(items));
+  const mode = chooseExportBundle(items.length, canMany);
   state.exportGen += 1;
   const gen = state.exportGen;
-  const entries = items.map((item) => ({
-    item,
-    session: createExportSession(item.id),
-    file: null,
-  }));
   state.plainExport = {
     gen,
-    entries,
+    mode,
+    index: 0,
+    entries: items.map((item) => ({
+      item,
+      session: createExportSession(item.id),
+      file: null,
+    })),
     sharing: false,
     downloadTriggered: false,
     url: null,
-    zipFile: null,
-    forceZip: false,
   };
+  if (mode === "sequential") {
+    await decryptExportEntry(0, gen);
+    return;
+  }
   beginBusy();
   try {
-    for (let i = 0; i < entries.length; i += 1) {
-      const entry = entries[i];
-      const accepted = applyExportAction(entry.session, { type: "accept-warning" });
-      if (accepted.rejected || accepted.deleteEncryptedCopy || !exportStillCurrent(gen)) {
-        abortPlainExport("cancel");
-        return;
-      }
-      entry.session = accepted.session;
-      showProgress("正在本机解密", `${i + 1} / ${entries.length} ${entry.item.name || ""}`, i / entries.length);
-      const enc = await readEncryptedVideo(entry.item.id);
-      if (!exportStillCurrent(gen)) return;
-      if (!enc) throw new Error("加密文件丢失，可能已被系统清理。");
-      const mime = exportContentType(entry.item.name, entry.item.mime);
-      const plainBlob = await decryptPvidBlob(state.dekKey, enc, {
-        mime,
-        onProgress: (done, total) => {
-          if (!exportStillCurrent(gen)) return;
-          const part = total ? done / total : 1;
-          showProgress(
-            "正在本机解密",
-            `${i + 1} / ${entries.length} ${entry.item.name || ""}`,
-            (i + part) / entries.length
-          );
-        },
-      });
-      if (!exportStillCurrent(gen)) return;
-      const name = exportFileName(entry.item.name, mime);
-      const parsedTime = Date.parse(entry.item.createdAt || "");
-      entry.file = new File([plainBlob], name, {
-        type: mime,
-        lastModified: Number.isFinite(parsedTime) ? parsedTime : Date.now(),
-      });
-      const ready = applyExportAction(entry.session, { type: "decrypt-ok" });
-      if (ready.rejected || ready.deleteEncryptedCopy || !exportStillCurrent(gen)) {
-        abortPlainExport("decrypt-fail");
-        return;
-      }
-      entry.session = ready.session;
+    for (let i = 0; i < items.length; i += 1) {
+      const ok = await decryptExportEntry(i, gen, { keepBusy: true });
+      if (!ok) return;
     }
-    if (entries.length > 1) {
-      const packed = [];
-      for (const entry of entries) {
-        packed.push({ name: entry.file.name, data: new Uint8Array(await entry.file.arrayBuffer()) });
-      }
-      if (!exportStillCurrent(gen)) return;
-      const zipBytes = buildStoredZip(packed);
-      state.plainExport.zipFile = new File([zipBytes], `gitbb-${formatDateTime()}.zip`, {
-        type: "application/zip",
-      });
-    }
-    hideProgress();
-    showReadyToSaveSheet(gen);
-  } catch (err) {
     if (!exportStillCurrent(gen)) return;
     hideProgress();
-    const wrong = err?.code === "DECRYPT_FAIL" || err?.code === "BAD_PASSWORD";
-    abortPlainExport(wrong ? "wrong-key" : "decrypt-fail");
+    showReadyToSaveSheet(gen);
   } finally {
     endBusy();
   }
 }
 
+async function decryptExportEntry(index, gen, options = {}) {
+  const exp = state.plainExport;
+  if (!exp || exp.gen !== gen || !exportStillCurrent(gen)) return false;
+  const entry = exp.entries[index];
+  if (!entry) return false;
+  if (!state.unlocked || !state.dekKey) {
+    abortPlainExport("lock");
+    return false;
+  }
+  if (entry.session.phase === "idle") {
+    const accepted = applyExportAction(entry.session, { type: "accept-warning" });
+    if (accepted.rejected || accepted.deleteEncryptedCopy) {
+      abortPlainExport("cancel");
+      return false;
+    }
+    entry.session = accepted.session;
+  }
+  const ownBusy = !options.keepBusy;
+  if (ownBusy) beginBusy();
+  try {
+    const totalCount = exp.entries.length;
+    const label = `${index + 1} / ${totalCount} ${entry.item.name || ""}`;
+    const prefix = exp.mode === "sequential" ? `${EXPORT_APPLE_LIMIT_NOTE} ` : "";
+    showProgress("正在本机解密", `${prefix}第 ${label}`, 0);
+    const enc = await readEncryptedVideo(entry.item.id);
+    if (!exportStillCurrent(gen)) return false;
+    if (!enc) throw new Error("加密文件丢失，可能已被系统清理。");
+    const mime = exportContentType(entry.item.name, entry.item.mime);
+    const plainBlob = await decryptPvidBlob(state.dekKey, enc, {
+      mime,
+      onProgress: (done, total) => {
+        if (!exportStillCurrent(gen)) return;
+        showProgress(
+          "正在本机解密",
+          `${prefix}第 ${label}（${formatBytes(done)} / ${formatBytes(total || entry.item.size || 0)}）`,
+          total ? done / total : 0
+        );
+      },
+    });
+    if (!exportStillCurrent(gen)) return false;
+    const name = exportFileName(entry.item.name, mime);
+    const parsedTime = Date.parse(entry.item.createdAt || "");
+    entry.file = new File([plainBlob], name, {
+      type: mime,
+      lastModified: Number.isFinite(parsedTime) ? parsedTime : Date.now(),
+    });
+    const ready = applyExportAction(entry.session, { type: "decrypt-ok" });
+    if (ready.rejected || ready.deleteEncryptedCopy || !exportStillCurrent(gen)) {
+      abortPlainExport("decrypt-fail");
+      return false;
+    }
+    entry.session = ready.session;
+    exp.index = index;
+    if (exp.mode === "sequential") {
+      hideProgress();
+      showReadyToSaveSheet(gen);
+    }
+    return true;
+  } catch (err) {
+    if (!exportStillCurrent(gen)) return false;
+    hideProgress();
+    const wrong = err?.code === "DECRYPT_FAIL" || err?.code === "BAD_PASSWORD";
+    abortPlainExport(wrong ? "wrong-key" : "decrypt-fail");
+    return false;
+  } finally {
+    if (ownBusy) endBusy();
+  }
+}
+
 function showReadyToSaveSheet(gen) {
   const exp = state.plainExport;
-  if (!exp || exp.gen !== gen || !exp.entries?.length || exp.entries.some((entry) => !entry.file)) return;
-  const many = exp.entries.length > 1;
-  const bundle = chooseExportBundle(
-    exp.entries.length,
-    !exp.forceZip && canShareFiles(exp.entries.map((entry) => entry.file))
-  );
+  if (!exp || exp.gen !== gen || !exp.entries?.length) return;
+  const sequential = exp.mode === "sequential";
+  const current = sequential ? exp.entries[exp.index] : null;
+  if (sequential) {
+    if (!current?.file || current.session.phase !== "ready") return;
+  } else if (exp.entries.some((entry) => !entry.file || entry.session.phase !== "ready")) {
+    return;
+  }
   const wrap = document.createElement("div");
   const lead = document.createElement("p");
-  if (!many) {
-    lead.textContent = `「${exp.entries[0].file.name}」已在本机解密。请点一次「保存到系统…」。这是原视频，不是压缩包。网页应用不能直接写回相册。`;
-  } else if (bundle === "files") {
-    lead.textContent = `这 ${exp.entries.length} 个视频已在本机解密。请点一次「保存到系统…」，它们会一起出现在同一次系统分享里。`;
+  if (sequential) {
+    lead.textContent = `${EXPORT_APPLE_LIMIT_NOTE}第 ${exp.index + 1} / ${exp.entries.length}：「${current.file.name}」已解密。请点「保存到系统…」。面板打开后只移除这一个。`;
+  } else if (exp.entries.length === 1) {
+    lead.textContent = `「${exp.entries[0].file.name}」已在本机解密。请点一次「保存到系统…」。这是原视频。网页应用不能直接写回相册。`;
   } else {
-    lead.textContent = `这 ${exp.entries.length} 个视频已在本机解密。系统不能把它们放进同一次分享，所以已打成一个压缩包「${exp.zipFile?.name || "gitbb.zip"}」。请点一次「保存到系统…」。`;
+    lead.textContent = `这 ${exp.entries.length} 个视频已在本机解密。请点一次「保存到系统…」，它们会一起出现在同一次系统分享里。`;
   }
   const warn = document.createElement("p");
   warn.className = "alert alert-danger";
@@ -1444,7 +1478,7 @@ function showReadyToSaveSheet(gen) {
         onClick: () => handoffPlainExport(gen),
       },
       {
-        label: "取消",
+        label: exp?.mode === "sequential" ? "停止，保留其余" : "取消",
         className: "btn-ghost",
         onClick: () => abortPlainExport("cancel"),
       },
@@ -1466,13 +1500,12 @@ function triggerPlainDownload(exp, file) {
   link.remove();
 }
 
-function bundleFiles(exp) {
-  const originals = exp.entries.map((entry) => entry.file);
-  const mode = chooseExportBundle(originals.length, !exp.forceZip && canShareFiles(originals));
-  if (mode === "zip") {
-    return exp.zipFile ? [exp.zipFile] : [];
+function filesForHandoff(exp) {
+  if (exp.mode === "sequential") {
+    const file = exp.entries[exp.index]?.file;
+    return file ? [file] : [];
   }
-  return originals;
+  return exp.entries.map((entry) => entry.file).filter(Boolean);
 }
 
 async function handoffPlainExport(gen) {
@@ -1482,10 +1515,18 @@ async function handoffPlainExport(gen) {
     abortPlainExport("lock");
     return;
   }
-  if (exp.entries.some((entry) => entry.session.phase !== "ready")) return;
-  const files = bundleFiles(exp);
+  const targets = exp.mode === "sequential" ? [exp.entries[exp.index]] : exp.entries;
+  if (targets.some((entry) => !entry || entry.session.phase !== "ready" || !entry.file)) return;
+  const files = filesForHandoff(exp);
   if (!files.length) {
     toast("没能准备分享文件，加密副本仍保留");
+    return;
+  }
+  if (exp.mode === "files" && files.length > 1 && !canShareFiles(files)) {
+    exp.mode = "sequential";
+    exp.index = 0;
+    toast(EXPORT_APPLE_LIMIT_NOTE);
+    showReadyToSaveSheet(gen);
     return;
   }
   exp.sharing = true;
@@ -1514,17 +1555,13 @@ async function handoffPlainExport(gen) {
   if (failed) {
     if (failed.name === "AbortError") {
       outcome = "share-aborted";
-    } else if (exp.entries.length > 1 && !exp.forceZip) {
-      exp.forceZip = true;
-      toast("多个视频没能一起分享，已改为一个压缩包。请再点一次保存。加密副本仍保留");
-      showReadyToSaveSheet(gen);
-      return;
     } else {
       toast("系统分享没有打开，请再点一次。加密副本仍保留");
       return;
     }
   }
-  for (const entry of exp.entries) {
+  const presented = exp.mode === "sequential" ? [exp.entries[exp.index]] : exp.entries;
+  for (const entry of presented) {
     const stepped = applyExportAction(entry.session, { type: outcome });
     if (stepped.rejected || !stepped.deleteEncryptedCopy || !deletionAllowed(stepped.session)) {
       abortPlainExport("cancel");
@@ -1539,12 +1576,9 @@ async function handoffPlainExport(gen) {
 async function removePresentedExport(gen) {
   const exp = state.plainExport;
   if (!exp || exp.gen !== gen) return;
-  const ids = exp.entries.map((entry) => entry.item.id);
-  let removed = 0;
-  for (const id of ids) {
-    const item = exp.entries.find((entry) => entry.item.id === id)?.item;
-    if (!item) continue;
-    const ok = await performDelete(item, "export");
+  const targets = exp.mode === "sequential" ? [exp.entries[exp.index]] : exp.entries;
+  for (const entry of targets) {
+    const ok = await performDelete(entry.item, "export");
     if (!ok) {
       releasePlainFile(exp, { immediate: !exp.downloadTriggered });
       state.plainExport = null;
@@ -1552,8 +1586,15 @@ async function removePresentedExport(gen) {
       state.exportGen += 1;
       return;
     }
-    removed += 1;
   }
+  if (exp.mode === "sequential" && exp.index + 1 < exp.entries.length) {
+    const next = exp.index + 1;
+    exp.index = next;
+    exp.downloadTriggered = false;
+    await decryptExportEntry(next, gen);
+    return;
+  }
+  const removed = targets.length;
   releasePlainFile(exp, { immediate: !exp.downloadTriggered });
   state.plainExport = null;
   state.exportBatch = null;
