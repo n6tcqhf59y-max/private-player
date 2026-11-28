@@ -83,6 +83,7 @@ import {
   exportFlowFinished,
   uniqueExportIds,
 } from "./export.js";
+import { IMPORT_SOURCE_TIP, IMPORT_SUCCESS_TITLE, shouldShowImportSourceTip } from "./import-tip.js";
 import { canDeselectAll, canSelectAll, deselectAll, selectAll, selectedVideos } from "./selection.js";
 import {
   IDLE_LOCK_MS,
@@ -1674,6 +1675,8 @@ async function importFiles(fileList) {
     );
     if (!ok) return;
   }
+  let imported = 0;
+  let failureMessage = "";
   beginBusy();
   try {
     for (let i = 0; i < files.length; i++) {
@@ -1734,17 +1737,39 @@ async function importFiles(fileList) {
         hasThumb: Boolean(thumbBlob),
       });
       await persistCatalog();
+      imported += 1;
     }
-    renderLibrary();
-    toast(files.length === 1 ? "已放入 1 个文件" : `已放入 ${files.length} 个文件`);
   } catch (err) {
     console.error(err);
-    toast(err.message || "导入失败，可能是存储空间不足");
+    failureMessage = err.message || "导入失败，可能是存储空间不足";
   } finally {
     hideProgress();
     $("file-import").value = "";
     endBusy();
   }
+  if (imported) renderLibrary();
+  if (shouldShowImportSourceTip(imported)) showImportSourceSheet();
+  if (failureMessage) toast(failureMessage);
+}
+
+function showImportSourceSheet() {
+  const wrap = document.createElement("div");
+  const lead = document.createElement("p");
+  lead.textContent = IMPORT_SOURCE_TIP;
+  wrap.append(lead);
+  openSheet({
+    title: IMPORT_SUCCESS_TITLE,
+    body: wrap,
+    actions: [
+      {
+        label: "确定",
+        className: "btn-primary",
+        onClick: () => {
+          if (state.unlocked) showView("view-library");
+        },
+      },
+    ],
+  });
 }
 
 async function playFromLibrary(startId, shuffle) {
