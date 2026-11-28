@@ -1,6 +1,6 @@
 /* 只缓存程序文件，绝不缓存用户文件。 */
 
-const CACHE = "gitbb-v11";
+const CACHE = "gitbb-v12";
 const ASSETS = [
   "./",
   "./index.html",
@@ -19,6 +19,7 @@ const ASSETS = [
   "./js/lock-policy.js",
   "./js/playback.js",
   "./js/selection.js",
+  "./js/import-tip.js",
 ];
 
 const ASSET_PATHS = new Set(ASSETS.map((path) => new URL(path, self.location).pathname));
