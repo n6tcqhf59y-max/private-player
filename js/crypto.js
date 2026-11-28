@@ -22,6 +22,7 @@ import {
   u32,
   u64,
 } from "./util.js";
+import { chunksForPlainRange, pvidChunkLayout } from "./stream-play.js";
 
 export const PBKDF2_ITERATIONS = 600_000;
 export const CHUNK_SIZE = 1024 * 1024;
@@ -375,6 +376,55 @@ export async function decryptPvidBlob(dekKey, pvidBlob, options = {}) {
   for (const p of parts) p.fill?.(0);
   parts.length = 0;
   return blob;
+}
+
+/**
+ * 只解密明文区间 [start, endExclusive)。播放用，不组装整段明文。
+ * 导出仍用 decryptPvidBlob。
+ */
+export async function decryptPvidRange(dekKey, pvidBlob, start, endExclusive) {
+  if (!pvidBlob || pvidBlob.size < PVID_HEADER_SIZE) {
+    throw new CryptoError("加密视频文件头不完整。", "BAD_PVID");
+  }
+  const headerBuf = new Uint8Array(
+    await pvidBlob.slice(0, PVID_HEADER_SIZE).arrayBuffer()
+  );
+  const header = parsePvidHeader(headerBuf);
+  const total = header.originalSize;
+  const from = Math.max(0, Number(start) || 0);
+  let to = Number(endExclusive);
+  if (!Number.isFinite(to) || to > total) to = total;
+  if (to < from) to = from;
+  const out = new Uint8Array(to - from);
+  if (!out.length) return { bytes: out, total, header };
+  const indexes = chunksForPlainRange(total, header.chunkSize, from, to);
+  let cursor = 0;
+  for (const index of indexes) {
+    const layout = pvidChunkLayout(total, header.chunkSize, index);
+    if (!layout || layout.encOffset + layout.encLength > pvidBlob.size) {
+      throw new CryptoError("加密视频数据不完整。", "BAD_PVID");
+    }
+    const enc = new Uint8Array(
+      await pvidBlob.slice(layout.encOffset, layout.encOffset + layout.encLength).arrayBuffer()
+    );
+    const plain = await decryptChunk(dekKey, enc);
+    enc.fill(0);
+    if (plain.length !== layout.plainLength) {
+      plain.fill(0);
+      throw new CryptoError("分块长度与文件头不一致。", "BAD_PVID");
+    }
+    const sliceFrom = Math.max(from, layout.plainOffset);
+    const sliceTo = Math.min(to, layout.plainOffset + layout.plainLength);
+    const piece = plain.subarray(sliceFrom - layout.plainOffset, sliceTo - layout.plainOffset);
+    out.set(piece, cursor);
+    cursor += piece.length;
+    plain.fill(0);
+  }
+  if (cursor !== out.length) {
+    out.fill(0);
+    throw new CryptoError("分块范围不完整。", "BAD_PVID");
+  }
+  return { bytes: out, total, header };
 }
 
 export async function encryptJson(dekKey, value) {

@@ -9,6 +9,9 @@ import {
   decryptBytes,
   encryptBlobChunked,
   decryptPvidBlob,
+  decryptPvidRange,
+  parsePvidHeader,
+  PVID_HEADER_SIZE,
   CryptoError,
 } from "./crypto.js";
 import {
@@ -92,6 +95,7 @@ import {
   shouldArmIdleLock,
   shouldLockForIdle,
 } from "./lock-policy.js";
+import { PLAY_RANGE_MAX, playbackByteWindow } from "./stream-play.js";
 import {
   RATE_PRESETS,
   SKIP_SECONDS,
@@ -103,6 +107,7 @@ import {
 } from "./playback.js";
 
 const LARGE_FILE_BYTES = 400 * 1024 * 1024;
+const PLAY_MEMORY_FALLBACK_MAX = 32 * 1024 * 1024;
 const HIDE_CONTROLS_MS = 3500;
 
 const $ = (id) => document.getElementById(id);
@@ -120,6 +125,8 @@ const state = {
   playQueue: null,
   shuffleMode: false,
   videoObjectUrl: null,
+  playSession: null,
+  playGen: 0,
   wakeLock: null,
   idleTimer: null,
   hideControlsTimer: null,
@@ -291,13 +298,7 @@ function revokeThumbs() {
 
 function stopPlayback() {
   const video = $("playerVideo");
-  video.pause();
-  video.removeAttribute("src");
-  video.load();
-  if (state.videoObjectUrl) {
-    URL.revokeObjectURL(state.videoObjectUrl);
-    state.videoObjectUrl = null;
-  }
+  clearPlayMedia(video);
   releaseWakeLock();
   state.playQueue = null;
 }
@@ -1796,29 +1797,40 @@ async function loadCurrentVideo(autoplay) {
     toast("找不到这部视频");
     return;
   }
-  if (item.size > LARGE_FILE_BYTES) {
-    toast("这部视频较大，解密时可能占用较多内存");
-  }
   const video = $("playerVideo");
   stopSrcOnly();
   $("playerTitle").textContent = item.name || "未命名视频";
-  showProgress("正在打开", item.name, 0);
+  showProgress("正在打开", item.name, 0.2);
+  const gen = state.playGen;
   try {
     const enc = await readEncryptedVideo(item.id);
+    if (gen !== state.playGen) return;
     if (!enc) throw new Error("加密文件丢失，可能已被系统清理。请从备份恢复。");
-    const plainBlob = await decryptPvidBlob(state.dekKey, enc, {
-      mime: item.mime || guessMime(item.name),
-      onProgress: (done, total) => {
-        showProgress("正在打开", `${item.name}（${formatBytes(done)} / ${formatBytes(total)}）`, total ? done / total : 0);
-      },
-    });
-    state.videoObjectUrl = URL.createObjectURL(plainBlob);
+    const mime = item.mime || guessMime(item.name);
+    const streaming = await ensurePlayController();
+    if (gen !== state.playGen) return;
     video.setAttribute("playsinline", "");
     video.setAttribute("webkit-playsinline", "");
     video.playsInline = true;
+    video.preload = "metadata";
     video.playbackRate = state.playbackRate;
     applyFrameFit(video);
-    video.src = state.videoObjectUrl;
+    video.onerror = () => {
+      if (gen !== state.playGen) return;
+      toast("无法播放");
+    };
+    if (streaming) {
+      const token = randomId();
+      state.playSession = { id: item.id, token, blob: enc, mime };
+      video.src = playMediaUrl(item.id, token);
+    } else if (item.size <= PLAY_MEMORY_FALLBACK_MAX) {
+      const plainBlob = await decryptPvidBlob(state.dekKey, enc, { mime });
+      if (gen !== state.playGen) return;
+      state.videoObjectUrl = URL.createObjectURL(plainBlob);
+      video.src = state.videoObjectUrl;
+    } else {
+      throw new Error("这部视频较长，请再打开一次页面后再播放。");
+    }
     $("btn-prev").disabled = !state.playQueue.hasPrev();
     $("btn-next").disabled = !state.playQueue.hasNext();
     hideProgress();
@@ -1832,19 +1844,112 @@ async function loadCurrentVideo(autoplay) {
     await tryWakeLock();
     showPlayerControls(true);
   } catch (err) {
+    if (gen !== state.playGen) return;
     hideProgress();
     toast(err.message || "无法播放");
   }
 }
 
-function stopSrcOnly() {
-  const video = $("playerVideo");
-  video.pause();
-  video.removeAttribute("src");
-  video.load();
+function playMediaUrl(id, token) {
+  const base = new URL("./", document.baseURI);
+  return new URL(
+    `play-media/${encodeURIComponent(id)}?s=${encodeURIComponent(token)}`,
+    base
+  ).href;
+}
+
+function clearPlayMedia(video) {
+  state.playGen += 1;
+  state.playSession = null;
+  if (video) {
+    video.onerror = null;
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+  }
   if (state.videoObjectUrl) {
     URL.revokeObjectURL(state.videoObjectUrl);
     state.videoObjectUrl = null;
+  }
+}
+
+function stopSrcOnly() {
+  clearPlayMedia($("playerVideo"));
+}
+
+async function ensurePlayController() {
+  if (!navigator.serviceWorker?.getRegistration) return false;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    if (!reg) return false;
+    if (navigator.serviceWorker.controller) return true;
+    await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise((resolve) => setTimeout(resolve, 4000)),
+    ]);
+    return Boolean(navigator.serviceWorker.controller);
+  } catch {
+    return false;
+  }
+}
+
+async function onPlayRangeMessage(event) {
+  const data = event.data;
+  if (!data || data.type !== "gitbb-play-range") return;
+  const port = event.ports?.[0];
+  if (!port) return;
+  try {
+    const session = state.playSession;
+    if (!state.unlocked || !state.dekKey || !session || session.token !== data.token || session.id !== data.id) {
+      port.postMessage({ error: "没有正在播放的视频", status: 404 });
+      return;
+    }
+    if (session.blob.size < PVID_HEADER_SIZE) {
+      port.postMessage({ error: "无法读取这一段", status: 500 });
+      return;
+    }
+    const header = parsePvidHeader(
+      new Uint8Array(await session.blob.slice(0, PVID_HEADER_SIZE).arrayBuffer())
+    );
+    const span = playbackByteWindow(header.originalSize, data.range, PLAY_RANGE_MAX);
+    if (span.unsatisfiable) {
+      port.postMessage({ error: "范围无效", status: 416, total: header.originalSize });
+      return;
+    }
+    if (span.empty) {
+      const bytes = new Uint8Array(0);
+      port.postMessage({
+        ok: true,
+        bytes,
+        total: 0,
+        start: 0,
+        end: 0,
+        mime: session.mime,
+      });
+      return;
+    }
+    const { bytes, total } = await decryptPvidRange(
+      state.dekKey,
+      session.blob,
+      span.start,
+      span.end + 1
+    );
+    if (state.playSession?.token !== data.token) {
+      bytes.fill(0);
+      port.postMessage({ error: "没有正在播放的视频", status: 404 });
+      return;
+    }
+    const end = bytes.length ? span.start + bytes.length - 1 : span.start;
+    port.postMessage(
+      { ok: true, bytes, total, start: span.start, end, mime: session.mime },
+      [bytes.buffer]
+    );
+  } catch {
+    try {
+      port.postMessage({ error: "无法读取这一段", status: 500 });
+    } catch {
+      /* 端口已关闭 */
+    }
   }
 }
 
@@ -2496,6 +2601,7 @@ function bindEvents() {
     if (!video.paused) clearIdleTimer();
   });
   video.addEventListener("loadedmetadata", () => {
+    video.playbackRate = state.playbackRate;
     updateTimeUi();
     applyFrameFit(video);
   });
@@ -2544,6 +2650,9 @@ function bindEvents() {
       tryWakeLock();
     }
   });
+  if (navigator.serviceWorker) {
+    navigator.serviceWorker.addEventListener("message", onPlayRangeMessage);
+  }
   $("overlay").addEventListener("click", (ev) => {
     if (ev.target !== $("overlay")) return;
     const dismiss = state.sheetDismiss;

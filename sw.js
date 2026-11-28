@@ -1,6 +1,6 @@
 /* 只缓存程序文件，绝不缓存用户文件。 */
 
-const CACHE = "gitbb-v13";
+const CACHE = "gitbb-v14";
 const ASSETS = [
   "./",
   "./index.html",
@@ -20,6 +20,7 @@ const ASSETS = [
   "./js/playback.js",
   "./js/selection.js",
   "./js/import-tip.js",
+  "./js/stream-play.js",
 ];
 
 const ASSET_PATHS = new Set(ASSETS.map((path) => new URL(path, self.location).pathname));
@@ -79,12 +80,100 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+const PLAY_RANGE_MAX = 8 * 1024 * 1024;
+
+function playMediaId(url) {
+  const marker = "/play-media/";
+  const at = url.pathname.indexOf(marker);
+  if (at < 0) return null;
+  const rest = url.pathname.slice(at + marker.length);
+  if (!rest || rest.includes("/")) return null;
+  try {
+    return decodeURIComponent(rest);
+  } catch {
+    return null;
+  }
+}
+
+function askPage(client, payload) {
+  return new Promise((resolve, reject) => {
+    const channel = new MessageChannel();
+    const timer = setTimeout(() => {
+      channel.port1.onmessage = null;
+      reject(new Error("timeout"));
+    }, 20000);
+    channel.port1.onmessage = (event) => {
+      clearTimeout(timer);
+      resolve(event.data || {});
+    };
+    client.postMessage(payload, [channel.port2]);
+  });
+}
+
+async function handlePlayRequest(event, url) {
+  const id = playMediaId(url);
+  const token = url.searchParams.get("s") || "";
+  if (!id || !token) return new Response("找不到视频", { status: 404 });
+  let client = null;
+  if (event.clientId) client = await self.clients.get(event.clientId);
+  if (!client) {
+    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    client = all[0] || null;
+  }
+  if (!client) return new Response("页面不在", { status: 503 });
+  let reply;
+  try {
+    reply = await askPage(client, {
+      type: "gitbb-play-range",
+      id,
+      token,
+      range: event.request.headers.get("range") || "",
+    });
+  } catch {
+    return new Response("无法读取这一段", { status: 500 });
+  }
+  if (!reply || reply.error) {
+    if (reply?.status === 416) {
+      return new Response(null, {
+        status: 416,
+        headers: {
+          "Content-Range": `bytes */${reply.total ?? "*"}`,
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+    return new Response("无法读取这一段", { status: reply?.status === 404 ? 404 : 500 });
+  }
+  const bytes = reply.bytes instanceof Uint8Array ? reply.bytes : new Uint8Array(reply.bytes || []);
+  if (bytes.byteLength > PLAY_RANGE_MAX) return new Response("范围过大", { status: 500 });
+  const total = Number(reply.total);
+  const start = Number(reply.start);
+  const end = Number(reply.end);
+  const headers = {
+    "Content-Type": reply.mime || "video/mp4",
+    "Content-Length": String(bytes.byteLength),
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "no-store",
+  };
+  const whole = bytes.byteLength === total && start === 0 && end === total - 1;
+  if (!event.request.headers.get("range") && whole) {
+    return new Response(bytes, { status: 200, headers });
+  }
+  headers["Content-Range"] = `bytes ${start}-${end}/${total}`;
+  return new Response(event.request.method === "HEAD" ? null : bytes, { status: 206, headers });
+}
+
 self.addEventListener("fetch", (event) => {
   const request = event.request;
-  if (request.method !== "GET") return;
-
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+  if (playMediaId(url)) {
+    if (request.method !== "GET" && request.method !== "HEAD") return;
+    event.respondWith(handlePlayRequest(event, url));
+    return;
+  }
+  if (request.method !== "GET") return;
   if (url.protocol === "blob:" || url.protocol === "data:") return;
   if (url.pathname.endsWith("/sw.js")) return;
 
