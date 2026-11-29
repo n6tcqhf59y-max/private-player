@@ -110,10 +110,19 @@ describe("播放控制", () => {
     const html = readFileSync(new URL("index.html", root), "utf8");
     const top = html.slice(html.indexOf('class="player-top"'), html.indexOf('class="player-bottom"'));
     const bottom = html.slice(html.indexOf('class="player-bottom"'), html.indexOf('id="overlay"'));
-    const rateRow = bottom.slice(bottom.indexOf('class="rate-row"'), bottom.indexOf('id="rate-panel"'));
+    const transport = bottom.slice(bottom.indexOf('class="transport"'), bottom.indexOf('id="rate-panel"'));
+    const order = ["btn-back-10", "btn-prev", "btn-play", "btn-next", "btn-forward-10", "btn-rate", "btn-fullscreen"];
+    let at = -1;
+    for (const id of order) {
+      const next = transport.indexOf(`id="${id}"`);
+      assert.ok(next > at, id);
+      at = next;
+    }
     assert.equal(top.includes("btn-fullscreen"), false);
-    assert.equal(rateRow.includes("btn-fullscreen"), true);
-    assert.equal(rateRow.includes("btn-rate"), true);
+    assert.equal(html.includes("rate-row"), false);
+    const css = readFileSync(new URL("css/app.css", root), "utf8");
+    assert.match(css, /\.transport\s*\{[^}]*flex-wrap:\s*nowrap/);
+    assert.equal(css.includes("flex-wrap: wrap;\n}"), false);
     assert.match(app, /webkitEnterFullscreen/);
     assert.match(app, /webkitExitFullscreen/);
     assert.match(app, /fullscreenAction/);
