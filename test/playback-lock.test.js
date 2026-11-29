@@ -19,7 +19,7 @@ import {
   SKIP_SECONDS,
   clampRate,
   frameFit,
-  fullscreenStrategy,
+  fullscreenAction,
   skipTime,
 } from "../js/playback.js";
 import { KEY_CATALOG, KEY_RECOVERY, KEY_VAULT, defaultSettings } from "../js/storage.js";
@@ -95,14 +95,28 @@ describe("播放控制", () => {
     assert.equal(frameFit(0, 0, 100, 100).bars, "unknown");
   });
 
-  it("全屏优先用播放器元素，没有接口时用样式铺满，不用系统视频全屏", () => {
-    assert.equal(fullscreenStrategy({ active: true, standard: true }), "exit");
-    assert.equal(fullscreenStrategy({ standard: true, webkit: true }), "element");
-    assert.equal(fullscreenStrategy({ webkit: true }), "element-webkit");
-    assert.equal(fullscreenStrategy({}), "css");
+  it("iPhone 用视频全屏，按钮在播放控制右下角", () => {
+    assert.equal(fullscreenAction({ displayingWebkit: true, videoWebkit: true }), "exit-video-webkit");
+    assert.equal(fullscreenAction({ fullscreenElement: true, standard: true }), "exit-document");
+    assert.equal(fullscreenAction({ cssFill: true }), "exit-css");
+    assert.equal(
+      fullscreenAction({ videoWebkit: true, standard: true, webkit: true }),
+      "video-webkit"
+    );
+    assert.equal(fullscreenAction({ standard: true, webkit: true }), "element");
+    assert.equal(fullscreenAction({ webkit: true }), "element-webkit");
+    assert.equal(fullscreenAction({}), "css");
     const app = readFileSync(new URL("js/app.js", root), "utf8");
-    assert.equal(app.includes("webkitEnterFullscreen"), false);
-    assert.match(app, /player-fill/);
+    const html = readFileSync(new URL("index.html", root), "utf8");
+    const top = html.slice(html.indexOf('class="player-top"'), html.indexOf('class="player-bottom"'));
+    const bottom = html.slice(html.indexOf('class="player-bottom"'), html.indexOf('id="overlay"'));
+    const rateRow = bottom.slice(bottom.indexOf('class="rate-row"'), bottom.indexOf('id="rate-panel"'));
+    assert.equal(top.includes("btn-fullscreen"), false);
+    assert.equal(rateRow.includes("btn-fullscreen"), true);
+    assert.equal(rateRow.includes("btn-rate"), true);
+    assert.match(app, /webkitEnterFullscreen/);
+    assert.match(app, /webkitExitFullscreen/);
+    assert.match(app, /fullscreenAction/);
     assert.match(app, /btn-back-10|skipPlayback/);
   });
 });

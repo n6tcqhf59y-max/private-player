@@ -941,9 +941,25 @@ button {
 }
 
 .rate-row {
-  display: flex;
-  justify-content: center;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
   margin-top: 8px;
+}
+
+.rate-row #btn-rate {
+  grid-column: 2;
+  justify-self: center;
+}
+
+.rate-row #btn-fullscreen {
+  grid-column: 3;
+  justify-self: end;
+  width: 44px;
+  height: 44px;
+  min-height: 44px;
+  background: transparent;
+  color: #fff;
 }
 
 .rate-row .btn {

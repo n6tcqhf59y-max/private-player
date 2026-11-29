@@ -1,7 +1,6 @@
 /**
  * 播放控制：快进快退、倍速范围、画面适应和全屏策略。
- * 不读取真实视频。全屏优先用页面元素，以便倍速和快退按钮还在。
- * iOS 的 webkitEnterFullscreen 会换成系统播放器，自定义按钮会消失，因此不用它。
+ * 不读取真实视频。iPhone 上进入全屏用视频元素的 webkitEnterFullscreen。
  */
 
 export const MIN_RATE = 0.1;
@@ -52,11 +51,15 @@ export function frameFit(videoWidth, videoHeight, viewWidth, viewHeight) {
 }
 
 /**
- * standard / webkit：把播放器元素本身全屏，自定义控件还在里面。
- * css：接口不可用时铺满可视区域，仍然用 contain。
+ * iPhone 主屏幕应用里，页面元素的 requestFullscreen 常常存在但没有效果。
+ * 视频自己的 webkitEnterFullscreen 才会进入系统全屏。
+ * 没有这套接口时，再全屏整个播放器，最后才用样式铺满。
  */
-export function fullscreenStrategy(capabilities) {
-  if (capabilities?.active) return "exit";
+export function fullscreenAction(capabilities) {
+  if (capabilities?.displayingWebkit) return "exit-video-webkit";
+  if (capabilities?.fullscreenElement) return "exit-document";
+  if (capabilities?.cssFill) return "exit-css";
+  if (capabilities?.videoWebkit) return "video-webkit";
   if (capabilities?.standard) return "element";
   if (capabilities?.webkit) return "element-webkit";
   return "css";
