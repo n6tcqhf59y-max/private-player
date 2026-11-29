@@ -1,0 +1,76 @@
+/**
+ * 播放时只解密请求到的那一段明文。
+ * 不读取视频，也不改 PVID 格式。
+ */
+
+export const PLAY_RANGE_MAX = 8 * 1024 * 1024;
+
+const HEADER_BYTES = 18;
+const IV_BYTES = 12;
+const TAG_BYTES = 16;
+
+export function pvidChunkLayout(originalSize, chunkSize, chunkIndex) {
+  const size = Number(originalSize);
+  const span = Number(chunkSize);
+  const index = Number(chunkIndex);
+  if (!Number.isFinite(size) || size < 0 || !Number.isFinite(span) || span < 1) return null;
+  if (!Number.isInteger(index) || index < 0) return null;
+  const count = size === 0 ? 0 : Math.ceil(size / span);
+  if (index >= count) return null;
+  const plainOffset = index * span;
+  const plainLength = Math.min(span, size - plainOffset);
+  const stride = IV_BYTES + span + TAG_BYTES;
+  return {
+    plainOffset,
+    plainLength,
+    encOffset: HEADER_BYTES + index * stride,
+    encLength: IV_BYTES + plainLength + TAG_BYTES,
+  };
+}
+
+export function chunksForPlainRange(originalSize, chunkSize, start, endExclusive) {
+  const size = Number(originalSize);
+  const span = Number(chunkSize);
+  const from = Number(start);
+  const to = Number(endExclusive);
+  if (!Number.isFinite(size) || size <= 0 || !Number.isFinite(span) || span < 1) return [];
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from || from >= size) return [];
+  const first = Math.floor(Math.max(0, from) / span);
+  const last = Math.floor((Math.min(size, to) - 1) / span);
+  const out = [];
+  for (let i = first; i <= last; i += 1) out.push(i);
+  return out;
+}
+
+/**
+ * HTTP Range（含 bytes=0- 这种到文件尾的请求）收成最多 maxBytes 的窗口。
+ * end 含尾。未带 Range 时也只给开头一段，避免把整段明文一次读出。
+ */
+export function playbackByteWindow(total, rangeHeader, maxBytes = PLAY_RANGE_MAX) {
+  const size = Number(total);
+  const cap = Number(maxBytes);
+  if (!Number.isFinite(size) || size < 0 || !Number.isFinite(cap) || cap < 1) {
+    return { unsatisfiable: true };
+  }
+  if (size === 0) return { start: 0, end: -1, empty: true };
+  let start = 0;
+  let end = size - 1;
+  const header = rangeHeader == null ? "" : String(rangeHeader).trim();
+  if (header) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(header);
+    if (!match || (match[1] === "" && match[2] === "")) return { unsatisfiable: true };
+    if (match[1] === "") {
+      const suffix = Number(match[2]);
+      if (!Number.isFinite(suffix) || suffix <= 0) return { unsatisfiable: true };
+      start = Math.max(0, size - suffix);
+    } else {
+      start = Number(match[1]);
+      end = match[2] === "" ? size - 1 : Number(match[2]);
+      if (!Number.isFinite(start) || !Number.isFinite(end)) return { unsatisfiable: true };
+    }
+  }
+  if (start < 0 || start >= size || end < start) return { unsatisfiable: true };
+  end = Math.min(end, size - 1);
+  if (end - start + 1 > cap) end = start + cap - 1;
+  return { start, end };
+}
