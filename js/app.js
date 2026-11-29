@@ -102,7 +102,7 @@ import {
   clampRate,
   formatRate,
   frameFit,
-  fullscreenStrategy,
+  fullscreenAction,
   skipTime,
 } from "./playback.js";
 
@@ -2352,46 +2352,73 @@ function applyFrameFit(video) {
   if (video) video.dataset.fit = fit.fit;
 }
 
+function fullscreenFlags() {
+  const video = $("playerVideo");
+  const root = $("view-player");
+  return {
+    displayingWebkit: Boolean(video?.webkitDisplayingFullscreen),
+    fullscreenElement: Boolean(document.fullscreenElement || document.webkitFullscreenElement),
+    cssFill: Boolean(root?.classList.contains("player-fill")),
+    videoWebkit: typeof video?.webkitEnterFullscreen === "function",
+    standard: typeof root?.requestFullscreen === "function",
+    webkit: typeof root?.webkitRequestFullscreen === "function",
+  };
+}
+
 function syncFullscreenClass() {
   const root = $("view-player");
   const active = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
-  if (!active && !root.classList.contains("player-fill")) return;
   if (!active) root.classList.remove("player-fill");
   applyFrameFit($("playerVideo"));
+  syncFullscreenButton();
+}
+
+function syncFullscreenButton() {
+  const button = $("btn-fullscreen");
+  if (!button) return;
+  const flags = fullscreenFlags();
+  const active = Boolean(flags.displayingWebkit || flags.fullscreenElement || flags.cssFill);
+  button.setAttribute("aria-pressed", active ? "true" : "false");
+  button.setAttribute("aria-label", active ? "退出全屏" : "全屏");
 }
 
 async function toggleFullscreen() {
+  const video = $("playerVideo");
   const root = $("view-player");
-  const active = Boolean(
-    document.fullscreenElement || document.webkitFullscreenElement || root.classList.contains("player-fill")
-  );
-  const plan = fullscreenStrategy({
-    active,
-    standard: typeof root.requestFullscreen === "function",
-    webkit: typeof root.webkitRequestFullscreen === "function",
-  });
-  if (plan === "exit") {
-    root.classList.remove("player-fill");
-    try {
-      if (document.exitFullscreen && (document.fullscreenElement || document.webkitFullscreenElement)) {
-        await document.exitFullscreen();
-      } else {
-        document.webkitExitFullscreen?.();
-      }
-    } catch {
-      /* 样式全屏已经退出 */
-    }
-    applyFrameFit($("playerVideo"));
-    return;
-  }
-  root.classList.add("player-fill");
+  const plan = fullscreenAction(fullscreenFlags());
   try {
-    if (plan === "element") await root.requestFullscreen();
-    else if (plan === "element-webkit") root.webkitRequestFullscreen();
+    if (plan === "exit-video-webkit") {
+      video.webkitExitFullscreen();
+    } else if (plan === "exit-document") {
+      root.classList.remove("player-fill");
+      if (document.exitFullscreen) await document.exitFullscreen();
+      else document.webkitExitFullscreen?.();
+    } else if (plan === "exit-css") {
+      root.classList.remove("player-fill");
+    } else if (plan === "video-webkit") {
+      video.webkitEnterFullscreen();
+    } else if (plan === "element") {
+      root.classList.add("player-fill");
+      await root.requestFullscreen();
+    } else if (plan === "element-webkit") {
+      root.classList.add("player-fill");
+      root.webkitRequestFullscreen();
+    } else {
+      root.classList.add("player-fill");
+    }
   } catch {
-    /* 接口拒绝时仍用铺满画面的样式，控件留在播放器里 */
+    if (plan !== "video-webkit" && typeof video?.webkitEnterFullscreen === "function") {
+      try {
+        video.webkitEnterFullscreen();
+      } catch {
+        root.classList.add("player-fill");
+      }
+    } else if (!String(plan).startsWith("exit")) {
+      root.classList.add("player-fill");
+    }
   }
-  applyFrameFit($("playerVideo"));
+  syncFullscreenButton();
+  applyFrameFit(video);
 }
 
 function rememberRate(rate) {
@@ -2604,6 +2631,14 @@ function bindEvents() {
     video.playbackRate = state.playbackRate;
     updateTimeUi();
     applyFrameFit(video);
+  });
+  video.addEventListener("webkitbeginfullscreen", () => {
+    clearIdleTimer();
+    syncFullscreenButton();
+  });
+  video.addEventListener("webkitendfullscreen", () => {
+    syncFullscreenButton();
+    bumpActivity();
   });
   video.addEventListener("ended", async () => {
     if (state.playQueue?.hasNext()) {

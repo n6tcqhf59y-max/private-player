@@ -259,11 +259,6 @@
               </button>
               <div class="player-title" id="playerTitle"></div>
               <span class="badge" id="shuffleBadge" hidden>随机</span>
-              <button class="btn btn-icon" id="btn-fullscreen" type="button" aria-label="全屏">
-                <svg viewBox="0 0 24 24">
-                  <path d="M8 4H4v4M16 4h4v4M8 20H4v-4M16 20h4v-4" />
-                </svg>
-              </button>
             </div>
             <div class="player-bottom">
               <div class="progress-row">
@@ -287,6 +282,11 @@
               </div>
               <div class="rate-row">
                 <button class="btn btn-ghost" id="btn-rate" type="button" aria-label="播放速度">1×</button>
+                <button class="btn btn-icon" id="btn-fullscreen" type="button" aria-label="全屏" aria-pressed="false">
+                  <svg viewBox="0 0 24 24">
+                    <path d="M8 4H4v4M16 4h4v4M8 20H4v-4M16 20h4v-4" />
+                  </svg>
+                </button>
               </div>
               <div id="rate-panel" class="rate-panel" hidden>
                 <div id="rate-presets" class="rate-presets"></div>
