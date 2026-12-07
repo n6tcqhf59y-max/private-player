@@ -38,6 +38,7 @@ import {
   EXPORT_SHARE_MAX_BYTES,
   EXPORT_LARGE_DOWNLOAD_NOTE,
   shouldShareExportFiles,
+  shouldDeleteEncryptedCopyAfterHandoff,
 } from "../js/export.js";
 
 const root = new URL("..", import.meta.url);
@@ -262,6 +263,46 @@ describe("大文件导出流式解密", () => {
     assert.match(downloadFn, /link\.download/);
     assert.match(readRoot("js/export.js"), /EXPORT_SHARE_MAX_BYTES/);
     assert.equal(EXPORT_LARGE_DOWNLOAD_NOTE.includes("下载"), true);
+  });
+
+  it("大文件本机下载触发后不得删除库里的加密副本", () => {
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "download-triggered" }),
+      false
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: false, outcome: "download-triggered" }),
+      true
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: false, outcome: "share-resolved" }),
+      true
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: false, outcome: "share-aborted" }),
+      true
+    );
+    assert.ok(EXPORT_LARGE_DOWNLOAD_NOTE.includes("下载"));
+    assert.ok(EXPORT_LARGE_DOWNLOAD_NOTE.includes("系统提示"));
+    assert.ok(EXPORT_LARGE_DOWNLOAD_NOTE.includes("仍会保留") || EXPORT_LARGE_DOWNLOAD_NOTE.includes("还保留"));
+
+    const app = readRoot("js/app.js");
+    const handoffFn = app.slice(
+      app.indexOf("async function handoffPlainExport"),
+      app.indexOf("async function removePresentedExport")
+    );
+    const keepFn = app.slice(
+      app.indexOf("function finishLargeDownloadKeepCopy"),
+      app.indexOf("async function handoffPlainExport")
+    );
+    assert.match(handoffFn, /shouldDeleteEncryptedCopyAfterHandoff/);
+    assert.match(handoffFn, /largeDownload/);
+    assert.match(handoffFn, /finishLargeDownloadKeepCopy/);
+    assert.match(keepFn, /EXPORT_LARGE_DOWNLOAD_NOTE/);
+    assert.match(keepFn, /releasePlainFile/);
+    assert.equal(keepFn.includes("removePresentedExport"), false);
+    assert.equal(keepFn.includes("performDelete"), false);
+    assert.equal(/applyExportAction\([^)]*download-triggered/.test(keepFn), false);
   });
 });
 

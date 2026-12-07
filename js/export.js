@@ -56,7 +56,7 @@ const PRESENTED = new Set(["share-resolved", "share-aborted", "download-triggere
 export const EXPORT_SHARE_MAX_BYTES = 32 * 1024 * 1024;
 
 export const EXPORT_LARGE_DOWNLOAD_NOTE =
-  "文件较大，改为本机下载保存。请在系统提示里选择存放位置。";
+  "文件较大，已改为本机下载。请在系统提示里保存。软件里的原文件仍会保留。";
 
 /**
  * 大文件或非 File 对象时不要走 Web Share（会整包进堆）。
@@ -71,6 +71,15 @@ export function shouldShareExportFiles(files) {
     if ((Number(file.size) || 0) > EXPORT_SHARE_MAX_BYTES) return false;
   }
   return true;
+}
+
+/**
+ * 大文件本机下载无法确认是否存成功，不得删除库里的加密副本。
+ * 小文件 Web Share（含取消）以及小文件 download-triggered 仍按原规则删除。
+ */
+export function shouldDeleteEncryptedCopyAfterHandoff({ largeDownload = false, outcome } = {}) {
+  if (largeDownload) return false;
+  return PRESENTED.has(outcome);
 }
 
 export function shareFilesPayload(files) {

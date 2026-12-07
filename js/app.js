@@ -88,6 +88,7 @@ import {
   EXPORT_LARGE_DOWNLOAD_NOTE,
   EXPORT_SHARE_MAX_BYTES,
   shouldShareExportFiles,
+  shouldDeleteEncryptedCopyAfterHandoff,
   EXPORT_DONE_LABEL,
   chooseExportBundle,
   exportFlowFinished,
@@ -1144,6 +1145,7 @@ function releasePlainFile(exp, { immediate }) {
     downloadTriggered: Boolean(exp.downloadTriggered),
     immediate,
   });
+  const temps = [];
   for (const entry of exp.entries || []) {
     entry.file = null;
     entry.plainReady = false;
@@ -1152,14 +1154,21 @@ function releasePlainFile(exp, { immediate }) {
     const tempId = entry.tempPlainId;
     if (tempId) {
       entry.tempPlainId = null;
-      deleteExportPlain(tempId).catch(() => {});
+      temps.push(tempId);
     }
   }
+  const dropTemps = () => {
+    for (const id of temps) deleteExportPlain(id).catch(() => {});
+  };
   exp.file = null;
   exp.url = null;
-  if (!url || delay == null) return;
-  if (delay === 0) URL.revokeObjectURL(url);
-  else setTimeout(() => URL.revokeObjectURL(url), delay);
+  if (delay == null) return;
+  const later = () => {
+    if (url) URL.revokeObjectURL(url);
+    dropTemps();
+  };
+  if (delay === 0) later();
+  else setTimeout(later, delay);
 }
 
 function abortPlainExport(reason, { silent = false } = {}) {
@@ -1588,7 +1597,22 @@ async function filesForHandoff(exp) {
   return files;
 }
 
+function finishLargeDownloadKeepCopy(gen) {
+  const exp = state.plainExport;
+  if (!exp || exp.gen !== gen) return;
+  toast(EXPORT_LARGE_DOWNLOAD_NOTE);
+  state.exportGen += 1;
+  state.plainExport = null;
+  state.exportShareActive = false;
+  state.exportBatch = null;
+  // 下载刚触发，延迟撤销 URL、暂存，避免立刻失效；不删除库里的加密副本。
+  releasePlainFile(exp, { immediate: !exp.downloadTriggered });
+  closeOverlay();
+  hideProgress();
+}
+
 async function handoffPlainExport(gen) {
+
   const exp = state.plainExport;
   if (!exp || exp.gen !== gen || exp.sharing || !exp.entries?.length) return;
   if (!state.unlocked || !state.dekKey) {
@@ -1634,7 +1658,6 @@ async function handoffPlainExport(gen) {
       outcome = "share-resolved";
     } else {
       const first = targets[0];
-      if (!shouldShareExportFiles(files)) toast(EXPORT_LARGE_DOWNLOAD_NOTE);
       triggerPlainDownload(exp, files[0], first?.exportName || files[0].name || "export.bin");
       outcome = "download-triggered";
     }
@@ -1652,6 +1675,11 @@ async function handoffPlainExport(gen) {
       toast("系统分享没有打开，请再点一次。加密副本仍保留");
       return;
     }
+  }
+  const largeDownload = !preferShare && !shouldShareExportFiles(files);
+  if (!shouldDeleteEncryptedCopyAfterHandoff({ largeDownload, outcome })) {
+    if (largeDownload) finishLargeDownloadKeepCopy(gen);
+    return;
   }
   const presented = exp.mode === "sequential" ? [exp.entries[exp.index]] : exp.entries;
   for (const entry of presented) {
