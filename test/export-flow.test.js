@@ -35,6 +35,9 @@ import {
   remainingAfterStop,
   shouldSuppressAutoLock,
   uniqueExportIds,
+  EXPORT_SHARE_MAX_BYTES,
+  EXPORT_LARGE_DOWNLOAD_NOTE,
+  shouldShareExportFiles,
 } from "../js/export.js";
 
 const root = new URL("..", import.meta.url);
@@ -212,9 +215,53 @@ describe("大文件导出流式解密", () => {
     assert.match(app, /exportEntryPlainReady/);
     assert.match(handoffFn, /filesForHandoff/);
     assert.match(materializeFn, /readExportPlain/);
-    assert.match(materializeFn, /staged instanceof File/);
-    assert.match(materializeFn, /勿再 new File/);
+    assert.equal(/new\s+File\s*\(\s*\[/.test(materializeFn), false);
+    assert.equal(/arrayBuffer\s*\(/.test(materializeFn), false);
     assert.match(app, /link\.download\s*=\s*downloadName/);
+  });
+
+  it("大文件不应走 Web Share，避免整段明文进堆", () => {
+    assert.equal(EXPORT_SHARE_MAX_BYTES, 32 * 1024 * 1024);
+    assert.equal(shouldShareExportFiles([]), false);
+    const small = new File([new Uint8Array(16)], "a.mp4", { type: "video/mp4" });
+    assert.equal(shouldShareExportFiles([small]), true);
+    const large = {
+      name: "big.mp4",
+      size: EXPORT_SHARE_MAX_BYTES + 1,
+      type: "video/mp4",
+    };
+    Object.setPrototypeOf(large, File.prototype);
+    assert.equal(shouldShareExportFiles([large]), false);
+    assert.equal(shouldShareExportFiles([small, large]), false);
+    assert.equal(shouldShareExportFiles([new Blob([new Uint8Array(8)])]), false);
+  });
+
+  it("点保存后大文件走下载：handoff 用 shouldShareExportFiles，且 materialize 不做 new File([blob])", () => {
+    const app = readRoot("js/app.js");
+    const handoffFn = app.slice(
+      app.indexOf("async function handoffPlainExport"),
+      app.indexOf("async function removePresentedExport")
+    );
+    const materializeFn = app.slice(
+      app.indexOf("async function materializeExportFile"),
+      app.indexOf("function releasePlainFile")
+    );
+    const downloadFn = app.slice(
+      app.indexOf("function triggerPlainDownload"),
+      app.indexOf("async function filesForHandoff")
+    );
+    assert.match(handoffFn, /shouldShareExportFiles/);
+    assert.match(handoffFn, /preferShare/);
+    assert.match(handoffFn, /EXPORT_LARGE_DOWNLOAD_NOTE/);
+    assert.match(handoffFn, /triggerPlainDownload/);
+    assert.equal(/arrayBuffer\s*\(/.test(handoffFn), false);
+    assert.equal(/new\s+File\s*\(\s*\[/.test(handoffFn), false);
+    assert.equal(/new\s+File\s*\(\s*\[/.test(materializeFn), false);
+    assert.equal(/arrayBuffer\s*\(/.test(downloadFn), false);
+    assert.match(downloadFn, /createObjectURL/);
+    assert.match(downloadFn, /link\.download/);
+    assert.match(readRoot("js/export.js"), /EXPORT_SHARE_MAX_BYTES/);
+    assert.equal(EXPORT_LARGE_DOWNLOAD_NOTE.includes("下载"), true);
   });
 });
 

@@ -85,6 +85,9 @@ import {
   plainUrlRevokeDelayMs,
   shouldSuppressAutoLock,
   EXPORT_APPLE_LIMIT_NOTE,
+  EXPORT_LARGE_DOWNLOAD_NOTE,
+  EXPORT_SHARE_MAX_BYTES,
+  shouldShareExportFiles,
   EXPORT_DONE_LABEL,
   chooseExportBundle,
   exportFlowFinished,
@@ -1128,18 +1131,9 @@ async function materializeExportFile(entry) {
   if (!entry?.tempPlainId || !entry.exportName) return null;
   const staged = await readExportPlain(entry.tempPlainId, { fileName: entry.exportName });
   if (!staged) return null;
-  // OPFS getFile() 已是最终文件名的磁盘 File，直接用，勿再 new File([staged])。
-  if (typeof File !== "undefined" && staged instanceof File) {
-    entry.file = staged;
-    return staged;
-  }
-  // 无 OPFS 的 IDB 回退仍可能是 Blob，只能在用户点保存后才包装（可能占内存）。
-  const file = new File([staged], entry.exportName, {
-    type: entry.exportMime || staged.type || "application/octet-stream",
-    lastModified: entry.exportLastModified || Date.now(),
-  });
-  entry.file = file;
-  return file;
+  // OPFS getFile() 是磁盘 File；IDB 回退可能是 Blob。二者都直接用，禁止再包装拷贝整段明文。
+  entry.file = staged;
+  return staged;
 }
 
 function releasePlainFile(exp, { immediate }) {
@@ -1617,18 +1611,31 @@ async function handoffPlainExport(gen) {
     showReadyToSaveSheet(gen);
     return;
   }
+  const preferShare = canShareFiles(files) && shouldShareExportFiles(files);
+  if (!preferShare && exp.mode === "files" && files.length > 1) {
+    exp.mode = "sequential";
+    exp.index = 0;
+    toast(
+      files.some((f) => (Number(f?.size) || 0) > EXPORT_SHARE_MAX_BYTES)
+        ? EXPORT_LARGE_DOWNLOAD_NOTE
+        : EXPORT_APPLE_LIMIT_NOTE
+    );
+    showReadyToSaveSheet(gen);
+    return;
+  }
   exp.sharing = true;
   state.exportShareActive = true;
   beginBusy();
   let outcome = null;
   let failed = null;
   try {
-    if (canShareFiles(files)) {
+    if (preferShare) {
       await navigator.share(shareFilesPayload(files));
       outcome = "share-resolved";
     } else {
       const first = targets[0];
-      triggerPlainDownload(exp, files[0], first?.exportName || files[0].name);
+      if (!shouldShareExportFiles(files)) toast(EXPORT_LARGE_DOWNLOAD_NOTE);
+      triggerPlainDownload(exp, files[0], first?.exportName || files[0].name || "export.bin");
       outcome = "download-triggered";
     }
   } catch (err) {

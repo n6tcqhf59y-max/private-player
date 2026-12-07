@@ -52,6 +52,27 @@ const PRESENTED = new Set(["share-resolved", "share-aborted", "download-triggere
  * 只把文件交给系统分享。
  * iPhone 存到「文件」时，会把 share 的 title 或 text 另存成一个「文本」。
  */
+/** 超过此大小不用 Web Share，以免 iOS 把整段明文拷进内存杀页。 */
+export const EXPORT_SHARE_MAX_BYTES = 32 * 1024 * 1024;
+
+export const EXPORT_LARGE_DOWNLOAD_NOTE =
+  "文件较大，改为本机下载保存。请在系统提示里选择存放位置。";
+
+/**
+ * 大文件或非 File 对象时不要走 Web Share（会整包进堆）。
+ * files[].size 只读元数据，不会读内容。
+ */
+export function shouldShareExportFiles(files) {
+  const list = Array.isArray(files) ? files : [];
+  if (!list.length) return false;
+  for (const file of list) {
+    if (!file) return false;
+    if (typeof File !== "undefined" && !(file instanceof File)) return false;
+    if ((Number(file.size) || 0) > EXPORT_SHARE_MAX_BYTES) return false;
+  }
+  return true;
+}
+
 export function shareFilesPayload(files) {
   return { files };
 }
