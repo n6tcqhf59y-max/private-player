@@ -134,7 +134,7 @@ import {
   shouldArmIdleLock,
   shouldLockForIdle,
 } from "./lock-policy.js";
-import { PLAY_RANGE_MAX, playbackByteWindow } from "./stream-play.js";
+import { PLAY_RANGE_MAX, PLAY_CONCURRENCY_MAX, playbackByteWindow } from "./stream-play.js";
 import {
   RATE_PRESETS,
   SKIP_SECONDS,
@@ -1447,12 +1447,20 @@ function startPlainExport(items) {
     },
     actions: [
       {
-        label: allLargeExportItems(resolved) ? "开始保存" : "开始导出",
+        label: resolved.some(isLargeExportItem) ? "开始保存" : "开始导出",
         className: "btn-primary",
         onClick: () => {
           exitSelectMode();
           if (!state.exportBatch?.ids?.length) return;
-          if (allLargeExportItems(resolved)) {
+          const larges = resolved.filter(isLargeExportItem);
+          const smalls = resolved.filter((item) => !isLargeExportItem(item));
+          if (larges.length) {
+            // 任何 >32MiB 都走按需直出；混选时先逐个导大文件，再导小文件。
+            state.exportBatch = {
+              ids: larges.map((item) => item.id),
+              index: 0,
+              pendingSmallIds: smalls.map((item) => item.id),
+            };
             beginLargeExportBatch();
             return;
           }
@@ -1478,13 +1486,36 @@ function probeShareFiles(items) {
 }
 
 async function beginLargeExportBatch() {
-  const ids = state.exportBatch?.ids || [];
+  const batch = state.exportBatch;
+  const ids = batch?.ids || [];
   const items = ids
     .map((id) => state.catalog.videos.find((video) => video.id === id))
     .filter(Boolean);
   if (!items.length) return;
-  state.exportBatch = { ids: items.map((item) => item.id), index: 0 };
-  await startLargeExportStream(items[0]);
+  const index = Math.max(0, Number(batch.index) || 0);
+  if (index >= items.length) {
+    await continueLargeExportBatch();
+    return;
+  }
+  batch.ids = items.map((item) => item.id);
+  batch.index = index;
+  await startLargeExportStream(items[index]);
+}
+
+async function continueLargeExportBatch() {
+  const batch = state.exportBatch;
+  if (!batch) return;
+  const next = (Number(batch.index) || 0) + 1;
+  if (next < (batch.ids || []).length) {
+    batch.index = next;
+    await beginLargeExportBatch();
+    return;
+  }
+  const smallIds = Array.isArray(batch.pendingSmallIds) ? batch.pendingSmallIds.filter(Boolean) : [];
+  state.exportBatch = smallIds.length ? { ids: smallIds, index: 0 } : null;
+  if (smallIds.length) {
+    await decryptExportBatch();
+  }
 }
 
 async function decryptExportBatch() {
@@ -1536,6 +1567,12 @@ async function decryptExportEntry(index, gen, options = {}) {
   if (!exp || exp.gen !== gen || !exportStillCurrent(gen)) return false;
   const entry = exp.entries[index];
   if (!entry) return false;
+  if (isLargeExportItem(entry.item)) {
+    // 大于 32MiB 禁止 writeExportPlain 整文件明文暂存。
+    abortPlainExport("cancel", { silent: true });
+    await startLargeExportStream(entry.item);
+    return false;
+  }
   if (!state.unlocked || !state.dekKey) {
     abortPlainExport("lock");
     return false;
@@ -1732,7 +1769,7 @@ function clearExportStreamTimers() {
   state.exportStreamTimers = null;
 }
 
-function endExportStreamSession(reason) {
+function releaseExportStreamTransport() {
   clearExportStreamTimers();
   releaseExportWakeLock();
   const frame = state.exportStreamFrame;
@@ -1744,6 +1781,10 @@ function endExportStreamSession(reason) {
       /* 忽略 */
     }
   }
+}
+
+function endExportStreamSession(reason) {
+  releaseExportStreamTransport();
   if (state.exportStream) {
     state.exportStream = null;
   }
@@ -1808,7 +1849,11 @@ function renderExportStreamSheet() {
     actions.push({
       label: "确定",
       className: "btn-primary",
-      onClick: () => endExportStreamSession("done"),
+      onClick: async () => {
+        const wasTransferred = sess.state === "transferred";
+        endExportStreamSession("done");
+        if (wasTransferred) await continueLargeExportBatch();
+      },
     });
   } else {
     actions.push({
@@ -1991,8 +2036,7 @@ function onExportEndMessage(event) {
   if (state.exportStream) state.exportStream.sheetHidden = false;
   renderExportStreamSheet();
   if (isExportStreamTerminal(state.exportStream?.state)) {
-    clearExportStreamTimers();
-    releaseExportWakeLock();
+    releaseExportStreamTransport();
   }
 }
 
@@ -2112,8 +2156,9 @@ async function startLargeExportStream(item) {
       if (state.exportStream.state === "starting") {
         applyExportStreamEvent({ type: "fail", failReason: "start-timeout", at: Date.now() });
         state.exportStream.sheetHidden = false;
+        // 失败后仍要保留会话，否则「重新保存」拿不到 sess.item。
+        releaseExportStreamTransport();
         renderExportStreamSheet();
-        endExportStreamSession("start-timeout");
       }
     }, EXPORT_START_TIMEOUT_MS),
     stall: setInterval(() => {
@@ -2623,6 +2668,27 @@ async function ensurePlayController() {
   }
 }
 
+const playRangeGate = {
+  active: 0,
+  waiters: [],
+};
+
+function acquirePlayRangeSlot() {
+  if (playRangeGate.active < PLAY_CONCURRENCY_MAX) {
+    playRangeGate.active += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => playRangeGate.waiters.push(resolve)).then(() => {
+    playRangeGate.active += 1;
+  });
+}
+
+function releasePlayRangeSlot() {
+  playRangeGate.active = Math.max(0, playRangeGate.active - 1);
+  const next = playRangeGate.waiters.shift();
+  if (next) next();
+}
+
 async function onPlayRangeMessage(event) {
   const data = event.data;
   if (!data || data.type !== "gitbb-play-range") return;
@@ -2658,12 +2724,19 @@ async function onPlayRangeMessage(event) {
       });
       return;
     }
-    const { bytes, total } = await decryptPvidRange(
-      state.dekKey,
-      session.blob,
-      span.start,
-      span.end + 1
-    );
+    await acquirePlayRangeSlot();
+    let bytes;
+    let total;
+    try {
+      ({ bytes, total } = await decryptPvidRange(
+        state.dekKey,
+        session.blob,
+        span.start,
+        span.end + 1
+      ));
+    } finally {
+      releasePlayRangeSlot();
+    }
     if (state.playSession?.token !== data.token) {
       bytes.fill(0);
       port.postMessage({ error: "没有正在播放的视频", status: 404 });
