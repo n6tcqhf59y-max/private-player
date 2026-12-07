@@ -9,6 +9,7 @@ import {
   decryptBytes,
   encryptBlobChunked,
   decryptPvidBlob,
+  decryptPvidToWritable,
   decryptPvidRange,
   parsePvidHeader,
   PVID_HEADER_SIZE,
@@ -30,6 +31,9 @@ import {
   writeEncryptedThumb,
   readEncryptedThumb,
   deleteEncryptedThumb,
+  writeExportPlain,
+  readExportPlain,
+  deleteExportPlain,
   requestPersist,
   storageEstimate,
   loadSettings,
@@ -1119,6 +1123,14 @@ function releasePlainFile(exp, { immediate }) {
     downloadTriggered: Boolean(exp.downloadTriggered),
     immediate,
   });
+  for (const entry of exp.entries || []) {
+    entry.file = null;
+    const tempId = entry.tempPlainId;
+    if (tempId) {
+      entry.tempPlainId = null;
+      deleteExportPlain(tempId).catch(() => {});
+    }
+  }
   exp.file = null;
   exp.url = null;
   if (!url || delay == null) return;
@@ -1424,21 +1436,30 @@ async function decryptExportEntry(index, gen, options = {}) {
     if (!exportStillCurrent(gen)) return false;
     if (!enc) throw new Error("加密文件丢失，可能已被系统清理。");
     const mime = exportContentType(entry.item.name, entry.item.mime);
-    const plainBlob = await decryptPvidBlob(state.dekKey, enc, {
-      mime,
-      onProgress: (done, total) => {
-        if (!exportStillCurrent(gen)) return;
-        showProgress(
-          "正在本机解密",
-          `${prefix}第 ${label}（${formatBytes(done)} / ${formatBytes(total || entry.item.size || 0)}）`,
-          total ? done / total : 0
-        );
-      },
-    });
-    if (!exportStillCurrent(gen)) return false;
     const name = exportFileName(entry.item.name, mime);
     const parsedTime = Date.parse(entry.item.createdAt || "");
-    entry.file = new File([plainBlob], name, {
+    const tempId = randomId();
+    entry.tempPlainId = tempId;
+    await writeExportPlain(tempId, async (writable) => {
+      await decryptPvidToWritable(state.dekKey, enc, writable, {
+        onProgress: (done, total) => {
+          if (!exportStillCurrent(gen)) return;
+          showProgress(
+            "正在本机解密",
+            `${prefix}第 ${label}（${formatBytes(done)} / ${formatBytes(total || entry.item.size || 0)}）`,
+            total ? done / total : 0
+          );
+        },
+      });
+    });
+    if (!exportStillCurrent(gen)) {
+      entry.tempPlainId = null;
+      deleteExportPlain(tempId).catch(() => {});
+      return false;
+    }
+    const staged = await readExportPlain(tempId);
+    if (!staged) throw new Error("解密结果丢失，请重试。");
+    entry.file = new File([staged], name, {
       type: mime,
       lastModified: Number.isFinite(parsedTime) ? parsedTime : Date.now(),
     });
@@ -1606,6 +1627,14 @@ async function removePresentedExport(gen) {
       state.exportBatch = null;
       state.exportGen += 1;
       return;
+    }
+  }
+  for (const entry of targets) {
+    entry.file = null;
+    const tempId = entry.tempPlainId;
+    if (tempId) {
+      entry.tempPlainId = null;
+      deleteExportPlain(tempId).catch(() => {});
     }
   }
   if (!exportFlowFinished(exp.mode, exp.index, exp.entries.length)) {

@@ -219,6 +219,57 @@ export async function deleteEncryptedThumb(id) {
   await idbDeleteBlob(thumbKey(id));
 }
 
+function exportPlainKey(tempId) {
+  return `export-plain:${tempId}`;
+}
+
+/**
+ * 导出解密暂存：优先 OPFS，避免大文件明文整段进内存。
+ * source 可为 Blob/File，或 async (writable) => {}。
+ */
+export async function writeExportPlain(tempId, source) {
+  if (await hasOPFS()) {
+    try {
+      await opfsWrite("exports", `${tempId}.bin`, source);
+      return "opfs";
+    } catch {
+      try {
+        await opfsRemove("exports", `${tempId}.bin`);
+      } catch {
+        /* 忽略不完整文件 */
+      }
+    }
+  }
+  if (typeof source === "function") {
+    const parts = [];
+    const collector = {
+      write: async (chunk) => {
+        // 流式解密会在 write 返回后清零原块，这里必须拷贝。
+        parts.push(chunk instanceof Uint8Array ? chunk.slice() : chunk);
+      },
+      close: async () => {},
+    };
+    await source(collector);
+    await idbPutBlob(exportPlainKey(tempId), new Blob(parts, { type: "application/octet-stream" }));
+    return "idb";
+  }
+  await idbPutBlob(exportPlainKey(tempId), source);
+  return "idb";
+}
+
+export async function readExportPlain(tempId) {
+  if (await hasOPFS()) {
+    const file = await opfsRead("exports", `${tempId}.bin`);
+    if (file) return file;
+  }
+  return (await idbGetBlob(exportPlainKey(tempId))) || null;
+}
+
+export async function deleteExportPlain(tempId) {
+  if (await hasOPFS()) await opfsRemove("exports", `${tempId}.bin`);
+  await idbDeleteBlob(exportPlainKey(tempId));
+}
+
 export async function requestPersist() {
   if (!navigator.storage?.persist) {
     return { supported: false, persisted: false };

@@ -334,10 +334,13 @@ export async function encryptBlobChunked(dekKey, blob, onChunk, options = {}) {
 }
 
 /**
- * 从 PVID Blob 分块解密。onPlainChunk(uint8) 用于组装播放用 Blob。
- * 解密后不会把整个密文留在函数作用域。
+ * 分块解密 PVID 并写入 writable，每块写出后清零，避免整段明文同时留在内存。
+ * writable.write(chunk) 可返回 Promise。导出大文件应走这条路径。
  */
-export async function decryptPvidBlob(dekKey, pvidBlob, options = {}) {
+export async function decryptPvidToWritable(dekKey, pvidBlob, writable, options = {}) {
+  if (!writable || typeof writable.write !== "function") {
+    throw new CryptoError("缺少可写入目标。", "BAD_PVID");
+  }
   if (pvidBlob.size < PVID_HEADER_SIZE) {
     throw new CryptoError("加密视频文件头不完整。", "BAD_PVID");
   }
@@ -345,7 +348,6 @@ export async function decryptPvidBlob(dekKey, pvidBlob, options = {}) {
     await pvidBlob.slice(0, PVID_HEADER_SIZE).arrayBuffer()
   );
   const { chunkSize, originalSize } = parsePvidHeader(headerBuf);
-  const parts = [];
   let offset = PVID_HEADER_SIZE;
   let remaining = originalSize;
   const totalEnc = pvidBlob.size;
@@ -361,9 +363,14 @@ export async function decryptPvidBlob(dekKey, pvidBlob, options = {}) {
     const plain = await decryptChunk(dekKey, enc);
     enc.fill(0);
     if (plain.length !== plainLen) {
+      plain.fill(0);
       throw new CryptoError("分块长度与文件头不一致。", "BAD_PVID");
     }
-    parts.push(plain);
+    try {
+      await writable.write(plain);
+    } finally {
+      plain.fill(0);
+    }
     offset += encLen;
     remaining -= plainLen;
     options.onProgress?.(originalSize - remaining, originalSize);
@@ -371,6 +378,21 @@ export async function decryptPvidBlob(dekKey, pvidBlob, options = {}) {
   if (offset !== totalEnc) {
     throw new CryptoError("加密视频文件有多余数据。", "BAD_PVID");
   }
+}
+
+/**
+ * 从 PVID Blob 分块解密为 Blob。小文件或内存回退可用。
+ * 大文件导出请用 decryptPvidToWritable，避免整段明文堆在内存。
+ */
+export async function decryptPvidBlob(dekKey, pvidBlob, options = {}) {
+  const parts = [];
+  const writable = {
+    write: async (chunk) => {
+      // decryptPvidToWritable 会在 write 返回后清零原块，这里必须拷贝留存。
+      parts.push(chunk instanceof Uint8Array ? chunk.slice() : chunk);
+    },
+  };
+  await decryptPvidToWritable(dekKey, pvidBlob, writable, options);
   const mime = options.mime || "application/octet-stream";
   const blob = new Blob(parts, { type: mime });
   for (const p of parts) p.fill?.(0);

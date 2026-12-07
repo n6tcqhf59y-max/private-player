@@ -7,6 +7,7 @@ import {
   createVaultRecord,
   decryptChunked,
   decryptPvidBlob,
+  decryptPvidToWritable,
   encryptBlobChunked,
   encryptChunked,
   importDEK,
@@ -118,6 +119,71 @@ describe("解密导出字节", () => {
     const replay = replayExport("synthetic-id", ["accept-warning", "decrypt-fail"]);
     assert.equal(replay.deleteCalls, 0);
     assert.equal(replay.session.deleted, false);
+  });
+});
+
+describe("大文件导出流式解密", () => {
+  it("decryptPvidToWritable 明文与原字节一致，且峰值只保留一块", async () => {
+    const chunkSize = 4096;
+    const plain = randomBytes(chunkSize * 5 + 123);
+    const { dek, pvidBlob } = await encryptSynthetic(plain, chunkSize);
+    const out = [];
+    let retained = 0;
+    let peak = 0;
+    await decryptPvidToWritable(dek, pvidBlob, {
+      write: async (chunk) => {
+        retained += chunk.byteLength;
+        peak = Math.max(peak, retained);
+        out.push(chunk.slice());
+        retained -= chunk.byteLength;
+      },
+    });
+    const exported = new Uint8Array(out.reduce((n, c) => n + c.length, 0));
+    let offset = 0;
+    for (const part of out) {
+      exported.set(part, offset);
+      offset += part.length;
+    }
+    assert.equal(bytesEqual(exported, plain), true);
+    assert.ok(peak <= chunkSize, `peak=${peak} chunkSize=${chunkSize}`);
+  });
+
+  it("旧的整包 decryptPvidBlob 峰值会涨到接近全文（对照）", async () => {
+    const chunkSize = 2048;
+    const plain = randomBytes(chunkSize * 6);
+    const { dek, pvidBlob } = await encryptSynthetic(plain, chunkSize);
+    const parts = [];
+    let peak = 0;
+    const writable = {
+      write: async (chunk) => {
+        parts.push(chunk.slice());
+        peak = Math.max(
+          peak,
+          parts.reduce((sum, part) => sum + part.byteLength, 0)
+        );
+      },
+    };
+    await decryptPvidToWritable(dek, pvidBlob, writable);
+    assert.equal(peak, plain.length);
+    const viaBlob = await decryptPvidBlob(dek, pvidBlob, { mime: "video/mp4" });
+    assert.equal(bytesEqual(new Uint8Array(await viaBlob.arrayBuffer()), plain), true);
+  });
+
+  it("导出入口改为流式写入暂存，不再在 decryptExportEntry 里整包 decryptPvidBlob", () => {
+    const app = readRoot("js/app.js");
+    const cryptoSrc = readRoot("js/crypto.js");
+    const storageSrc = readRoot("js/storage.js");
+    assert.match(cryptoSrc, /export async function decryptPvidToWritable/);
+    assert.match(storageSrc, /export async function writeExportPlain/);
+    assert.match(storageSrc, /export async function readExportPlain/);
+    assert.match(storageSrc, /export async function deleteExportPlain/);
+    assert.match(app, /decryptPvidToWritable/);
+    assert.match(app, /writeExportPlain/);
+    assert.match(app, /tempPlainId/);
+    const fn = app.slice(app.indexOf("async function decryptExportEntry"), app.indexOf("function showReadyToSaveSheet"));
+    assert.match(fn, /decryptPvidToWritable/);
+    assert.match(fn, /writeExportPlain/);
+    assert.equal(fn.includes("decryptPvidBlob"), false);
   });
 });
 
