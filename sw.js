@@ -1,6 +1,6 @@
 /* 只缓存程序文件，绝不缓存用户文件。 */
 
-const CACHE = "gitbb-v18";
+const CACHE = "gitbb-v20";
 const ASSETS = [
   "./",
   "./index.html",
@@ -81,6 +81,16 @@ self.addEventListener("activate", (event) => {
 });
 
 const PLAY_RANGE_MAX = 8 * 1024 * 1024;
+const PLAY_PULL_TIMEOUT_MS = 30_000;
+const PLAY_PULL_RETRY = 1;
+const EXPORT_WINDOW_BYTES = 4 * 1024 * 1024;
+const EXPORT_QUEUE_WINDOWS = 2;
+const EXPORT_PULL_TIMEOUT_MS = 600_000;
+const EXPORT_PULL_RETRY = 2;
+const EXPORT_PROGRESS_INTERVAL_MS = 500;
+
+/** sid -> { controller, sent, total, token, clientId, aborting } */
+const activeExportStreams = new Map();
 
 function playMediaId(url) {
   const marker = "/play-media/";
@@ -95,33 +105,73 @@ function playMediaId(url) {
   }
 }
 
-function askPage(client, payload) {
-  return new Promise((resolve, reject) => {
-    const channel = new MessageChannel();
-    const timer = setTimeout(() => {
-      channel.port1.onmessage = null;
-      reject(new Error("timeout"));
-    }, 20000);
-    channel.port1.onmessage = (event) => {
-      clearTimeout(timer);
-      resolve(event.data || {});
-    };
-    client.postMessage(payload, [channel.port2]);
-  });
+function exportDownloadId(url) {
+  const marker = "/export-download/";
+  const at = url.pathname.indexOf(marker);
+  if (at < 0) return null;
+  const rest = url.pathname.slice(at + marker.length);
+  if (!rest || rest.includes("/")) return null;
+  try {
+    return decodeURIComponent(rest);
+  } catch {
+    return null;
+  }
 }
 
-/** 向所有 window clients 核对；有一个回复 ok 即可。不要只问 event.clientId（隐藏 iframe 没有处理函数）。 */
-async function askAnyWindowClient(payload) {
+function contentDispositionAttachment(fileName) {
+  const raw = String(fileName || "export.bin");
+  const fallback = raw.replace(/[^\x20-\x7E]+/g, "_").replace(/["\\]/g, "_") || "export.bin";
+  const starred = encodeURIComponent(raw).replace(/['()]/g, escape);
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${starred}`;
+}
+
+function askClientWithTimeout(client, payload, timeoutMs, retries) {
+  const attempt = (left) =>
+    new Promise((resolve, reject) => {
+      const channel = new MessageChannel();
+      const timer = setTimeout(() => {
+        channel.port1.onmessage = null;
+        if (left > 0) {
+          attempt(left - 1).then(resolve, reject);
+        } else {
+          reject(new Error("timeout"));
+        }
+      }, timeoutMs);
+      channel.port1.onmessage = (event) => {
+        clearTimeout(timer);
+        resolve(event.data || {});
+      };
+      try {
+        client.postMessage(payload, [channel.port2]);
+      } catch (err) {
+        clearTimeout(timer);
+        if (left > 0) attempt(left - 1).then(resolve, reject);
+        else reject(err);
+      }
+    });
+  return attempt(retries);
+}
+
+function askPage(client, payload) {
+  return askClientWithTimeout(client, payload, PLAY_PULL_TIMEOUT_MS, PLAY_PULL_RETRY);
+}
+
+/** 向所有 window clients 核对；返回 { reply, client }。优先可见聚焦页，不要只取隐藏 iframe。 */
+async function askAnyWindowClient(payload, timeoutMs = PLAY_PULL_TIMEOUT_MS) {
   const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   if (!all.length) return null;
+  const ranked = [...all].sort((a, b) => {
+    const score = (c) => (c.focused ? 2 : 0) + (c.visibilityState === "visible" ? 1 : 0);
+    return score(b) - score(a);
+  });
   return new Promise((resolve, reject) => {
-    let pending = all.length;
+    let pending = ranked.length;
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       reject(new Error("timeout"));
-    }, 20000);
+    }, timeoutMs);
     const finish = (value, isError) => {
       if (settled) return;
       settled = true;
@@ -129,16 +179,16 @@ async function askAnyWindowClient(payload) {
       if (isError) reject(value);
       else resolve(value);
     };
-    for (const client of all) {
+    for (const client of ranked) {
       const channel = new MessageChannel();
       channel.port1.onmessage = (event) => {
         const data = event.data || {};
         if (data.ok) {
-          finish(data, false);
+          finish({ reply: data, client }, false);
           return;
         }
         pending -= 1;
-        if (pending <= 0) finish(data, false);
+        if (pending <= 0) finish({ reply: data, client: null }, false);
       };
       try {
         client.postMessage(payload, [channel.port2]);
@@ -150,17 +200,23 @@ async function askAnyWindowClient(payload) {
   });
 }
 
+async function pickPlayClient(event) {
+  if (event.clientId) {
+    const direct = await self.clients.get(event.clientId);
+    if (direct) return direct;
+  }
+  const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  if (!all.length) return null;
+  const visible = all.filter((c) => c.visibilityState === "visible");
+  const focused = visible.find((c) => c.focused) || visible[0];
+  return focused || all[0] || null;
+}
 
 async function handlePlayRequest(event, url) {
   const id = playMediaId(url);
   const token = url.searchParams.get("s") || "";
   if (!id || !token) return new Response("找不到视频", { status: 404 });
-  let client = null;
-  if (event.clientId) client = await self.clients.get(event.clientId);
-  if (!client) {
-    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    client = all[0] || null;
-  }
+  const client = await pickPlayClient(event);
   if (!client) return new Response("页面不在", { status: 503 });
   let reply;
   try {
@@ -205,96 +261,270 @@ async function handlePlayRequest(event, url) {
   return new Response(event.request.method === "HEAD" ? null : bytes, { status: 206, headers });
 }
 
-function exportDownloadId(url) {
-  const marker = "/export-download/";
-  const at = url.pathname.indexOf(marker);
-  if (at < 0) return null;
-  const rest = url.pathname.slice(at + marker.length);
-  if (!rest || rest.includes("/")) return null;
+function parseExportRange(total, rangeHeader) {
+  const size = Number(total);
+  if (!Number.isFinite(size) || size < 0) return null;
+  if (size === 0) return { start: 0, end: -1, empty: true };
+  const header = rangeHeader == null ? "" : String(rangeHeader).trim();
+  if (!header) return { start: 0, end: size - 1 };
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header);
+  if (!match || (match[1] === "" && match[2] === "")) return null;
+  let start = 0;
+  let end = size - 1;
+  if (match[1] === "") {
+    const suffix = Number(match[2]);
+    if (!Number.isFinite(suffix) || suffix <= 0) return null;
+    start = Math.max(0, size - suffix);
+  } else {
+    start = Number(match[1]);
+    end = match[2] === "" ? size - 1 : Number(match[2]);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  }
+  if (start < 0 || start >= size || end < start) return null;
+  end = Math.min(end, size - 1);
+  return { start, end };
+}
+
+function notifyClient(client, payload) {
   try {
-    return decodeURIComponent(rest);
+    client.postMessage(payload);
   } catch {
-    return null;
+    /* 忽略 */
   }
 }
 
-function contentDispositionAttachment(fileName) {
-  const raw = String(fileName || "export.bin");
-  const fallback = raw.replace(/[^\x20-\x7E]+/g, "_").replace(/["\\]/g, "_") || "export.bin";
-  const starred = encodeURIComponent(raw).replace(/['()]/g, escape);
-  return `attachment; filename="${fallback}"; filename*=UTF-8''${starred}`;
-}
-
-function sanitizeExportFileName(name) {
-  const raw = String(name || "export.bin").trim() || "export.bin";
-  return raw.replace(/[\\/\u0000-\u001f]/g, "_");
-}
-
-async function openExportPlainFile(tempId, fileName) {
-  const root = await navigator.storage.getDirectory();
-  const exportsDir = await root.getDirectoryHandle("exports", { create: false });
-  const dir = await exportsDir.getDirectoryHandle(tempId, { create: false });
-  const fh = await dir.getFileHandle(sanitizeExportFileName(fileName), { create: false });
-  return fh.getFile();
+async function pullExportRange(client, sid, token, start, endExclusive) {
+  let lastErr = null;
+  for (let i = 0; i <= EXPORT_PULL_RETRY; i += 1) {
+    try {
+      const reply = await askClientWithTimeout(
+        client,
+        { type: "gitbb-export-range", sid, token, start, endExclusive },
+        EXPORT_PULL_TIMEOUT_MS,
+        0
+      );
+      if (reply?.ok && reply.bytes) {
+        const bytes = reply.bytes instanceof Uint8Array ? reply.bytes : new Uint8Array(reply.bytes);
+        return bytes;
+      }
+      lastErr = new Error(reply?.code || "pull-failed");
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("pull-failed");
 }
 
 async function handleExportDownload(event, url) {
-  const tempId = exportDownloadId(url);
+  const sid = exportDownloadId(url);
   const token = url.searchParams.get("s") || "";
-  if (!tempId || !token) return new Response("找不到导出文件", { status: 404 });
-  let reply;
+  if (!sid || !token) return new Response("找不到导出文件", { status: 404 });
+
+  let opened;
   try {
-    reply = await askAnyWindowClient({
-      type: "gitbb-export-download",
-      tempId,
-      token,
-    });
+    opened = await askAnyWindowClient(
+      { type: "gitbb-export-open", sid, token },
+      EXPORT_PULL_TIMEOUT_MS
+    );
   } catch {
     return new Response("无法核对下载", { status: 500 });
   }
-  if (!reply) return new Response("页面不在", { status: 503 });
-  if (!reply || reply.error || !reply.ok) {
+  if (!opened) return new Response("页面不在", { status: 503 });
+  const reply = opened.reply;
+  const client = opened.client;
+  if (!reply || reply.error || !reply.ok || !client) {
     return new Response("下载已失效", { status: reply?.status === 403 ? 403 : 404 });
   }
+
+  const plainSize = Number(reply.plainSize) || 0;
   const fileName = reply.fileName || "export.bin";
-  let file;
-  try {
-    file = await openExportPlainFile(tempId, fileName);
-  } catch {
-    return new Response("加密暂存不在", { status: 404 });
+  const mime = reply.mime || "application/octet-stream";
+  const range = parseExportRange(plainSize, event.request.headers.get("range"));
+  if (!range) {
+    return new Response(null, {
+      status: 416,
+      headers: {
+        "Content-Range": `bytes */${plainSize}`,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+      },
+    });
   }
-  if (!file) return new Response("加密暂存不在", { status: 404 });
+
+  const rangeStart = range.empty ? 0 : range.start;
+  const rangeEndInclusive = range.empty ? -1 : range.end;
+  const rangeEndExclusive = range.empty ? 0 : rangeEndInclusive + 1;
+  const contentLength = Math.max(0, rangeEndExclusive - rangeStart);
+
   const headers = {
-    "Content-Type": reply.mime || file.type || "application/octet-stream",
-    "Content-Length": String(file.size),
+    "Content-Type": mime,
+    "Content-Length": String(contentLength),
     "Content-Disposition": contentDispositionAttachment(fileName),
+    "Accept-Ranges": "bytes",
     "Cache-Control": "no-store",
   };
+  const isPartial = Boolean(event.request.headers.get("range")) && !range.empty;
+  if (isPartial) {
+    headers["Content-Range"] = `bytes ${rangeStart}-${rangeEndInclusive}/${plainSize}`;
+  }
+
   if (event.request.method === "HEAD") {
-    return new Response(null, { status: 200, headers });
+    return new Response(null, { status: isPartial ? 206 : 200, headers });
   }
-  // 响应即将发出：通知页面把持续说明改成「可以去选保存位置」。
-  // 这是页面能拿到的最早可靠信号；系统窗口是否立刻弹出仍由浏览器决定。
-  try {
-    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    for (const client of all) {
-      try {
-        client.postMessage({
-          type: "gitbb-export-download-started",
-          tempId,
-          token,
-        });
-      } catch {
-        /* 单个页面通知失败不影响下载 */
-      }
+
+  let streamController = null;
+  let sent = 0;
+  let offset = rangeStart;
+  let lastProgressAt = 0;
+  let finished = false;
+
+  let resolveDone;
+  const donePromise = new Promise((resolve) => {
+    resolveDone = resolve;
+  });
+  const record = {
+    controller: null,
+    sent: 0,
+    total: contentLength,
+    token,
+    clientId: client.id,
+    client,
+    aborting: false,
+    resolveDone,
+  };
+  activeExportStreams.set(sid, record);
+
+  const endNotify = (outcome, detail) => {
+    if (finished) return;
+    finished = true;
+    activeExportStreams.delete(sid);
+    notifyClient(client, {
+      type: "gitbb-export-end",
+      sid,
+      token,
+      outcome,
+      sent,
+      detail: detail || null,
+    });
+    try {
+      resolveDone?.();
+    } catch {
+      /* 忽略 */
     }
-  } catch {
-    /* 通知失败不阻断流式输出 */
-  }
-  // 用 File/Blob 本体或 stream，避免把整段读进 SW 内存。
-  const body = typeof file.stream === "function" ? file.stream() : file;
-  return new Response(body, { status: 200, headers });
+  };
+
+  const stream = new ReadableStream(
+    {
+      start(controller) {
+        streamController = controller;
+        record.controller = controller;
+        notifyClient(client, {
+          type: "gitbb-export-download-started",
+          sid,
+          token,
+          plainSize,
+          at: Date.now(),
+        });
+      },
+      async pull(controller) {
+        if (record.aborting) {
+          try {
+            controller.error(new DOMException("aborted", "AbortError"));
+          } catch {
+            /* 忽略 */
+          }
+          endNotify("cancelled");
+          return;
+        }
+        if (offset >= rangeEndExclusive) {
+          controller.close();
+          endNotify("complete");
+          return;
+        }
+        const endExclusive = Math.min(rangeEndExclusive, offset + EXPORT_WINDOW_BYTES);
+        try {
+          const bytes = await pullExportRange(client, sid, token, offset, endExclusive);
+          if (record.aborting) {
+            endNotify("cancelled");
+            throw new DOMException("aborted", "AbortError");
+          }
+          controller.enqueue(bytes);
+          sent += bytes.byteLength;
+          record.sent = sent;
+          offset = endExclusive;
+          const now = Date.now();
+          if (now - lastProgressAt >= EXPORT_PROGRESS_INTERVAL_MS) {
+            lastProgressAt = now;
+            notifyClient(client, {
+              type: "gitbb-export-progress",
+              sid,
+              token,
+              sent,
+              total: contentLength,
+              at: now,
+            });
+          }
+          if (offset >= rangeEndExclusive) {
+            controller.close();
+            endNotify("complete");
+          }
+        } catch (err) {
+          activeExportStreams.delete(sid);
+          try {
+            controller.error(err);
+          } catch {
+            /* 忽略 */
+          }
+          endNotify("error", String(err?.message || err));
+        }
+      },
+      cancel() {
+        record.aborting = true;
+        endNotify("cancelled");
+      },
+    },
+    { highWaterMark: EXPORT_QUEUE_WINDOWS }
+  );
+
+  event.waitUntil(donePromise);
+
+  return new Response(stream, { status: isPartial ? 206 : 200, headers });
 }
+
+self.addEventListener("message", (event) => {
+  const data = event.data;
+  if (!data || data.type !== "gitbb-export-abort") return;
+  const sid = data.sid;
+  const token = data.token;
+  const rec = activeExportStreams.get(sid);
+  if (!rec || rec.token !== token) return;
+  rec.aborting = true;
+  try {
+    rec.controller?.error(new DOMException("aborted", "AbortError"));
+  } catch {
+    /* 忽略 */
+  }
+  if (rec.client) {
+    try {
+      rec.client.postMessage({
+        type: "gitbb-export-end",
+        sid,
+        token,
+        outcome: "cancelled",
+        sent: rec.sent || 0,
+        detail: null,
+      });
+    } catch {
+      /* 忽略 */
+    }
+  }
+  activeExportStreams.delete(sid);
+  try {
+    rec.resolveDone?.();
+  } catch {
+    /* 忽略 */
+  }
+});
 
 self.addEventListener("fetch", (event) => {
   const request = event.request;

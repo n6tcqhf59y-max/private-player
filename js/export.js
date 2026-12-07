@@ -55,7 +55,7 @@ const PRESENTED = new Set(["share-resolved", "share-aborted", "download-triggere
 /** 超过此大小不用 Web Share，以免 iOS 把整段明文拷进内存杀页。 */
 export const EXPORT_SHARE_MAX_BYTES = 32 * 1024 * 1024;
 
-/** 大文件同源流式下载路径（由 Service Worker 从 OPFS 输出，页面不要 createObjectURL）。 */
+/** 大文件同源流式下载路径。id 现为会话 sid（按需解密直出），旧版曾用 tempPlainId。 */
 export function exportDownloadPath(tempId, token) {
   const id = encodeURIComponent(String(tempId || ""));
   const s = encodeURIComponent(String(token || ""));
@@ -67,26 +67,31 @@ export const EXPORT_STREAM_TEMP_KEEP_MS = 30 * 60 * 1000;
 export const EXPORT_LARGE_DOWNLOAD_NOTE =
   "文件较大，已开始本机下载。请等待系统下载完成；软件里的原文件仍会保留。";
 
-/** 估算等到系统保存窗口的保守速度，只用于整分钟提示，不是实测。 */
+/** @deprecated 大文件已改为按需解密直出，不再用固定速度估算等待。保留导出名供旧测试兼容。 */
 export const EXPORT_LARGE_SAVE_WAIT_BYTES_PER_MIN = 256 * 1024 * 1024;
 
+/** @deprecated 见 createRateMeter / exportStreamStatusLines */
 export const EXPORT_LARGE_SAVE_PREPARING_STATUS = "仍在准备";
 
+/** @deprecated */
 export const EXPORT_LARGE_SAVE_READY_NOTE =
   "系统保存窗口应该已经出现，可以去选保存位置。软件里的原文件仍会保留。";
 
+/** @deprecated */
 export function estimateLargeSaveWaitMinutes(size) {
   const bytes = Number(size) || 0;
   if (!(bytes > 0)) return 0;
   return Math.max(1, Math.round(bytes / EXPORT_LARGE_SAVE_WAIT_BYTES_PER_MIN));
 }
 
+/** @deprecated */
 export function largeSaveWaitText(size) {
   const minutes = estimateLargeSaveWaitMinutes(size);
   if (!minutes) return "大约需要几分钟";
   return `大约需要 ${minutes} 分钟`;
 }
 
+/** @deprecated */
 export function largeSavePreparingLines(size) {
   return [
     "正在准备保存。",
@@ -306,6 +311,11 @@ export function shouldSuppressAutoLock(flags) {
   if (!flags) return false;
   if (flags.exportShareActive) return true;
   if (flags.exportDownloadActive) return true;
+  if (flags.exportStreamActive) {
+    const hiddenMs = Number(flags.exportHiddenMs);
+    if (Number.isFinite(hiddenMs) && hiddenMs >= EXPORT_HIDDEN_SUPPRESS_MAX_MS) return false;
+    return true;
+  }
   return Number(flags.busy) > 0;
 }
 
@@ -376,3 +386,295 @@ export function bytesEqual(a, b) {
   }
   return true;
 }
+
+/* ===== appended helpers for on-demand export stream (Phase 0–2) ===== */
+
+export const EXPORT_STREAM_MIN_BYTES = EXPORT_SHARE_MAX_BYTES;
+export const EXPORT_WINDOW_BYTES = 4 * 1024 * 1024;
+export const EXPORT_QUEUE_WINDOWS = 2;
+export const EXPORT_START_TIMEOUT_MS = 30_000;
+export const EXPORT_PULL_TIMEOUT_MS = 600_000;
+export const EXPORT_PULL_RETRY = 2;
+export const EXPORT_STALL_MS = 45_000;
+export const EXPORT_PROGRESS_INTERVAL_MS = 500;
+export const EXPORT_RATE_ALPHA = 0.2;
+export const EXPORT_RATE_MIN_SAMPLE_MS = 8000;
+export const EXPORT_SESSION_HARD_CAP_MS = 6 * 3600 * 1000;
+export const EXPORT_HIDDEN_SUPPRESS_MAX_MS = 10 * 60 * 1000;
+
+export const MSG_EXPORT_OPEN = "gitbb-export-open";
+export const MSG_EXPORT_RANGE = "gitbb-export-range";
+export const MSG_EXPORT_STARTED = "gitbb-export-download-started";
+export const MSG_EXPORT_PROGRESS = "gitbb-export-progress";
+export const MSG_EXPORT_END = "gitbb-export-end";
+export const MSG_EXPORT_ABORT = "gitbb-export-abort";
+
+export const EXPORT_FAIL_TEXT = {
+  "no-controller": "请先完全关掉本应用，再从主屏幕重新打开一次，然后再保存。",
+  "no-opfs": "这台设备的存储不支持大文件保存。",
+  "enc-missing": "加密文件找不到，可能已被系统清理。",
+  "bad-pvid": "文件已损坏或密钥不匹配，库内原件未改动。",
+  "bad-key": "文件已损坏或密钥不匹配，库内原件未改动。",
+  "start-timeout": "没能开始保存。库内原件未改动，请重试。",
+  "page-gone": "传输被中断，可能因为锁屏或切换了应用。库内原件未改动，请重新保存。",
+  "sw-gone": "传输被中断，可能因为锁屏或切换了应用。库内原件未改动，请重新保存。",
+  "pull-timeout": "传输被中断，可能因为锁屏或切换了应用。库内原件未改动，请重新保存。",
+  lock: "应用已锁定，保存已停止。库内原件未改动。",
+  "user-cancel": "已取消。库内原件未改动。",
+  "download-cancelled": "已取消。库内原件未改动。",
+  "range-invalid": "内部错误，请重试。库内原件未改动。",
+  "decrypt-fail": "文件已损坏或密钥不匹配，库内原件未改动。",
+  "disk-full": "请清理 iPhone 空间后重试。库内原件未改动。",
+};
+
+const STREAM_ACTIVE = new Set(["starting", "streaming", "stalled"]);
+const STREAM_TERMINAL = new Set(["transferred", "failed", "cancelled", "interrupted"]);
+
+export function isExportStreamActive(state) {
+  return STREAM_ACTIVE.has(state);
+}
+
+export function isExportStreamTerminal(state) {
+  return STREAM_TERMINAL.has(state);
+}
+
+export function exportFailText(code) {
+  return EXPORT_FAIL_TEXT[code] || "保存失败。库内原件未改动，请重试。";
+}
+
+export function formatExportEta(etaSec) {
+  if (etaSec == null || !Number.isFinite(etaSec) || etaSec < 0) return null;
+  if (etaSec < 60) return "不到 1 分钟";
+  const minutes = Math.ceil(etaSec / 60);
+  return `约 ${minutes} 分钟`;
+}
+
+export function createRateMeter({
+  alpha = EXPORT_RATE_ALPHA,
+  minSampleMs = EXPORT_RATE_MIN_SAMPLE_MS,
+} = {}) {
+  let rate = null;
+  let sampleMs = 0;
+  let last = null;
+  return {
+    reset() {
+      rate = null;
+      sampleMs = 0;
+      last = null;
+    },
+    noteHiddenGap() {
+      last = null;
+    },
+    update(sent, at = Date.now()) {
+      const bytes = Number(sent) || 0;
+      const now = Number(at) || Date.now();
+      if (!last) {
+        last = { sent: bytes, at: now };
+        return { rateBps: null, sampleMs };
+      }
+      const dt = now - last.at;
+      const db = bytes - last.sent;
+      last = { sent: bytes, at: now };
+      if (!(dt > 0) || db < 0) return { rateBps: sampleMs >= minSampleMs ? rate : null, sampleMs };
+      const instant = (db * 1000) / dt;
+      rate = rate == null ? instant : alpha * instant + (1 - alpha) * rate;
+      sampleMs += dt;
+      return { rateBps: sampleMs >= minSampleMs ? rate : null, sampleMs };
+    },
+    etaSec(remainingBytes) {
+      if (sampleMs < minSampleMs || rate == null || rate <= 0) return null;
+      const left = Math.max(0, Number(remainingBytes) || 0);
+      return left / rate;
+    },
+    get ready() {
+      return sampleMs >= minSampleMs && rate != null && rate > 0;
+    },
+  };
+}
+
+/**
+ * 纯状态归约。event: { type, at?, sent?, failReason?, outcome? }
+ * type: start | started | progress | stall-check | visibility | end | fail | cancel | lock | retry
+ */
+export function reduceExportStream(session, event) {
+  if (!session) return null;
+  const type = event?.type;
+  const at = Number(event?.at) || Date.now();
+  const cur = { ...session };
+  if (STREAM_TERMINAL.has(cur.state) && type !== "retry") {
+    return cur;
+  }
+  switch (type) {
+    case "start":
+      return {
+        ...cur,
+        state: "starting",
+        failReason: null,
+        startedAt: at,
+        firstByteAt: null,
+        lastProgressAt: at,
+        sentBytes: 0,
+        rateBps: null,
+        etaSec: null,
+        swStartedAt: null,
+      };
+    case "started":
+      if (cur.state === "starting" || cur.state === "streaming" || cur.state === "stalled") {
+        cur.state = "streaming";
+        cur.swStartedAt = at;
+        if (cur.firstByteAt == null) cur.firstByteAt = at;
+        cur.lastProgressAt = at;
+      }
+      return cur;
+    case "progress": {
+      const sent = Math.max(0, Number(event.sent) || 0);
+      if (cur.state === "starting" || cur.state === "streaming" || cur.state === "stalled") {
+        cur.state = "streaming";
+        cur.sentBytes = sent;
+        cur.lastProgressAt = at;
+        if (cur.firstByteAt == null && sent > 0) cur.firstByteAt = at;
+        if (event.rateBps != null) cur.rateBps = event.rateBps;
+        if (event.etaSec != null) cur.etaSec = event.etaSec;
+      }
+      return cur;
+    }
+    case "stall-check":
+      if (
+        cur.state === "streaming" &&
+        cur.lastProgressAt != null &&
+        at - cur.lastProgressAt > EXPORT_STALL_MS
+      ) {
+        cur.state = "stalled";
+      }
+      return cur;
+    case "end": {
+      const outcome = event.outcome || "complete";
+      if (outcome === "complete") {
+        cur.state = "transferred";
+        cur.sentBytes = Math.max(cur.sentBytes, Number(event.sent) || cur.sentBytes);
+        cur.failReason = null;
+      } else if (outcome === "cancelled") {
+        cur.state = "cancelled";
+        cur.failReason = "download-cancelled";
+      } else {
+        cur.state = "interrupted";
+        cur.failReason = event.failReason || "sw-gone";
+      }
+      return cur;
+    }
+    case "fail":
+      cur.state = "failed";
+      cur.failReason = event.failReason || "start-timeout";
+      return cur;
+    case "cancel":
+      cur.state = "cancelled";
+      cur.failReason = "user-cancel";
+      return cur;
+    case "lock":
+      cur.state = "failed";
+      cur.failReason = "lock";
+      return cur;
+    case "retry":
+      if (cur.state === "interrupted" || cur.state === "failed" || cur.state === "stalled") {
+        return {
+          ...cur,
+          state: "preflight",
+          failReason: null,
+          attempt: (Number(cur.attempt) || 1) + 1,
+          sentBytes: 0,
+          rateBps: null,
+          etaSec: null,
+          firstByteAt: null,
+          lastProgressAt: null,
+          swStartedAt: null,
+          sheetHidden: false,
+        };
+      }
+      return cur;
+    default:
+      return cur;
+  }
+}
+
+export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
+  const name = session?.fileName || "视频";
+  const total = Number(session?.plainSize) || 0;
+  const sent = Math.min(Number(session?.sentBytes) || 0, total || Number.MAX_SAFE_INTEGER);
+  const pct = total > 0 ? Math.min(100, Math.floor((sent / total) * 100)) : 0;
+  const lines = [];
+  const state = session?.state || "preflight";
+  if (state === "starting") {
+    lines.push("正在连接系统下载…");
+    if (!wakeLockOk) {
+      lines.push("请保持屏幕常亮。若常自动锁屏，可临时把系统自动锁定设为永不。");
+    } else {
+      lines.push("请保持屏幕常亮并留在本应用。");
+    }
+  } else if (state === "streaming") {
+    lines.push(`已交给系统 ${formatBytesSafe(sent)} / ${formatBytesSafe(total)}（${pct}%）`);
+    if (session?.etaSec == null) {
+      lines.push("正在测速…");
+    } else {
+      const eta = formatExportEta(session.etaSec);
+      lines.push(`传输中。预计还需${eta}（会随实际速度变化）。`);
+    }
+    lines.push(
+      "请保持屏幕常亮并留在本应用。系统如果已弹出提示，请先选存放位置，传输还会继续。"
+    );
+    if (!wakeLockOk) {
+      lines.push("若常自动锁屏，可临时把系统自动锁定设为永不。");
+    }
+  } else if (state === "stalled") {
+    lines.push(`已交给系统 ${formatBytesSafe(sent)} / ${formatBytesSafe(total)}（${pct}%）`);
+    lines.push("传输好像停住了。");
+  } else if (state === "transferred") {
+    lines.push(`已全部交给系统（${formatBytesSafe(total)}）。`);
+    lines.push("请在系统提示或「文件」›下载项里确认。软件里的原视频仍保留，确认无误后你可以自行删除。");
+  } else if (state === "interrupted" || state === "failed" || state === "cancelled") {
+    lines.push(exportFailText(session?.failReason));
+  } else {
+    lines.push("正在准备保存…");
+  }
+  return { title: exportStreamTitle(state), lines, progressRatio: total > 0 ? sent / total : 0 };
+}
+
+function exportStreamTitle(state) {
+  if (state === "starting") return "正在交给系统保存";
+  if (state === "streaming") return "正在交给系统保存";
+  if (state === "stalled") return "传输好像停住了";
+  if (state === "transferred") return "已交给系统";
+  if (state === "cancelled") return "已取消";
+  if (state === "failed" || state === "interrupted") return "保存未完成";
+  return "正在准备保存";
+}
+
+function formatBytesSafe(n) {
+  const num = Number(n) || 0;
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  if (num < 1024 * 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(num / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+/** 合成测试明文：块序号与块内偏移的确定模式，不读任何真实视频。 */
+export function syntheticPlainBytes(offset, length, chunkSize = 1024 * 1024) {
+  const out = new Uint8Array(Math.max(0, Number(length) || 0));
+  const span = Number(chunkSize) || 1024 * 1024;
+  const base = Math.max(0, Number(offset) || 0);
+  for (let i = 0; i < out.length; i += 1) {
+    const abs = base + i;
+    const chunkIndex = Math.floor(abs / span);
+    const within = abs % span;
+    out[i] = (chunkIndex * 131 + within + 17) & 0xff;
+  }
+  return out;
+}
+
+export function randomToken16() {
+  const b = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(b);
+  let s = "";
+  for (let i = 0; i < b.length; i += 1) s += String.fromCharCode(b[i]);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+

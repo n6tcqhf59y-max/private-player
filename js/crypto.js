@@ -26,6 +26,8 @@ import { chunksForPlainRange, pvidChunkLayout } from "./stream-play.js";
 
 export const PBKDF2_ITERATIONS = 600_000;
 export const CHUNK_SIZE = 1024 * 1024;
+export const DECRYPT_BLOB_MAX_BYTES = 64 * 1024 * 1024;
+export const DECRYPT_RANGE_MAX_BYTES = 16 * 1024 * 1024;
 export const SALT_BYTES = 16;
 export const IV_BYTES = 12;
 export const DEK_BYTES = 32;
@@ -286,6 +288,9 @@ export async function encryptChunked(dekKey, plaintext, chunkSize = CHUNK_SIZE) 
 export async function decryptChunked(dekKey, pvidBytes) {
   const data = pvidBytes instanceof Uint8Array ? pvidBytes : new Uint8Array(pvidBytes);
   const { chunkSize, originalSize } = parsePvidHeader(data);
+  if (originalSize > DECRYPT_BLOB_MAX_BYTES) {
+    throw new CryptoError("文件过大，无法整段解密到内存。", "TOO_LARGE");
+  }
   const parts = [];
   let offset = PVID_HEADER_SIZE;
   let remaining = originalSize;
@@ -317,10 +322,12 @@ export async function decryptChunked(dekKey, pvidBytes) {
 export async function encryptBlobChunked(dekKey, blob, onChunk, options = {}) {
   const chunkSize = options.chunkSize ?? CHUNK_SIZE;
   const size = Number(blob.size);
+  const signal = options.signal;
   await onChunk(encodePvidHeader(size, chunkSize));
   let offset = 0;
   let processed = 0;
   while (offset < size) {
+    if (signal?.aborted) throw new CryptoError("已取消。", "ABORTED");
     const end = Math.min(offset + chunkSize, size);
     const slice = blob.slice(offset, end);
     const buf = new Uint8Array(await slice.arrayBuffer());
@@ -335,7 +342,7 @@ export async function encryptBlobChunked(dekKey, blob, onChunk, options = {}) {
 
 /**
  * 分块解密 PVID 并写入 writable，每块写出后清零，避免整段明文同时留在内存。
- * writable.write(chunk) 可返回 Promise。导出大文件应走这条路径。
+ * writable.write(chunk) 可返回 Promise。小文件暂存或测试可用；大文件导出请走按需 decryptPvidRange。
  */
 export async function decryptPvidToWritable(dekKey, pvidBlob, writable, options = {}) {
   if (!writable || typeof writable.write !== "function") {
@@ -348,10 +355,12 @@ export async function decryptPvidToWritable(dekKey, pvidBlob, writable, options 
     await pvidBlob.slice(0, PVID_HEADER_SIZE).arrayBuffer()
   );
   const { chunkSize, originalSize } = parsePvidHeader(headerBuf);
+  const signal = options.signal;
   let offset = PVID_HEADER_SIZE;
   let remaining = originalSize;
   const totalEnc = pvidBlob.size;
   while (remaining > 0) {
+    if (signal?.aborted) throw new CryptoError("已取消。", "ABORTED");
     const plainLen = Math.min(chunkSize, remaining);
     const encLen = IV_BYTES + plainLen + GCM_TAG_BYTES;
     if (offset + encLen > totalEnc) {
@@ -385,6 +394,14 @@ export async function decryptPvidToWritable(dekKey, pvidBlob, writable, options 
  * 大文件导出请用 decryptPvidToWritable，避免整段明文堆在内存。
  */
 export async function decryptPvidBlob(dekKey, pvidBlob, options = {}) {
+  if (!pvidBlob || pvidBlob.size < PVID_HEADER_SIZE) {
+    throw new CryptoError("加密视频文件头不完整。", "BAD_PVID");
+  }
+  const headerOnly = new Uint8Array(await pvidBlob.slice(0, PVID_HEADER_SIZE).arrayBuffer());
+  const head = parsePvidHeader(headerOnly);
+  if (head.originalSize > DECRYPT_BLOB_MAX_BYTES) {
+    throw new CryptoError("文件过大，无法整段解密到内存。", "TOO_LARGE");
+  }
   const parts = [];
   const writable = {
     write: async (chunk) => {
@@ -401,46 +418,67 @@ export async function decryptPvidBlob(dekKey, pvidBlob, options = {}) {
 }
 
 /**
- * 只解密明文区间 [start, endExclusive)。播放用，不组装整段明文。
- * 导出仍用 decryptPvidBlob。
+ * 只解密明文区间 [start, endExclusive)。播放与按需导出共用。
+ * 可传入已解析的 header，避免每次重读文件头。
+ * 对覆盖窗口的密文一次连续读取，再按块 subarray 解密。
  */
-export async function decryptPvidRange(dekKey, pvidBlob, start, endExclusive) {
+export async function decryptPvidRange(dekKey, pvidBlob, start, endExclusive, options = {}) {
   if (!pvidBlob || pvidBlob.size < PVID_HEADER_SIZE) {
     throw new CryptoError("加密视频文件头不完整。", "BAD_PVID");
   }
-  const headerBuf = new Uint8Array(
-    await pvidBlob.slice(0, PVID_HEADER_SIZE).arrayBuffer()
-  );
-  const header = parsePvidHeader(headerBuf);
+  let header = options.header || null;
+  if (!header) {
+    const headerBuf = new Uint8Array(
+      await pvidBlob.slice(0, PVID_HEADER_SIZE).arrayBuffer()
+    );
+    header = parsePvidHeader(headerBuf);
+  }
   const total = header.originalSize;
   const from = Math.max(0, Number(start) || 0);
   let to = Number(endExclusive);
   if (!Number.isFinite(to) || to > total) to = total;
   if (to < from) to = from;
+  if (to - from > DECRYPT_RANGE_MAX_BYTES) {
+    throw new CryptoError("解密窗口过大。", "RANGE_TOO_LARGE");
+  }
   const out = new Uint8Array(to - from);
   if (!out.length) return { bytes: out, total, header };
   const indexes = chunksForPlainRange(total, header.chunkSize, from, to);
+  if (!indexes.length) return { bytes: out, total, header };
+  const first = pvidChunkLayout(total, header.chunkSize, indexes[0]);
+  const last = pvidChunkLayout(total, header.chunkSize, indexes[indexes.length - 1]);
+  if (!first || !last) {
+    throw new CryptoError("加密视频数据不完整。", "BAD_PVID");
+  }
+  const encStart = first.encOffset;
+  const encEnd = last.encOffset + last.encLength;
+  if (encEnd > pvidBlob.size) {
+    throw new CryptoError("加密视频数据不完整。", "BAD_PVID");
+  }
+  const encWindow = new Uint8Array(await pvidBlob.slice(encStart, encEnd).arrayBuffer());
   let cursor = 0;
-  for (const index of indexes) {
-    const layout = pvidChunkLayout(total, header.chunkSize, index);
-    if (!layout || layout.encOffset + layout.encLength > pvidBlob.size) {
-      throw new CryptoError("加密视频数据不完整。", "BAD_PVID");
-    }
-    const enc = new Uint8Array(
-      await pvidBlob.slice(layout.encOffset, layout.encOffset + layout.encLength).arrayBuffer()
-    );
-    const plain = await decryptChunk(dekKey, enc);
-    enc.fill(0);
-    if (plain.length !== layout.plainLength) {
+  try {
+    for (const index of indexes) {
+      const layout = pvidChunkLayout(total, header.chunkSize, index);
+      if (!layout) {
+        throw new CryptoError("加密视频数据不完整。", "BAD_PVID");
+      }
+      const local = layout.encOffset - encStart;
+      const enc = encWindow.subarray(local, local + layout.encLength);
+      const plain = await decryptChunk(dekKey, enc);
+      if (plain.length !== layout.plainLength) {
+        plain.fill(0);
+        throw new CryptoError("分块长度与文件头不一致。", "BAD_PVID");
+      }
+      const sliceFrom = Math.max(from, layout.plainOffset);
+      const sliceTo = Math.min(to, layout.plainOffset + layout.plainLength);
+      const piece = plain.subarray(sliceFrom - layout.plainOffset, sliceTo - layout.plainOffset);
+      out.set(piece, cursor);
+      cursor += piece.length;
       plain.fill(0);
-      throw new CryptoError("分块长度与文件头不一致。", "BAD_PVID");
     }
-    const sliceFrom = Math.max(from, layout.plainOffset);
-    const sliceTo = Math.min(to, layout.plainOffset + layout.plainLength);
-    const piece = plain.subarray(sliceFrom - layout.plainOffset, sliceTo - layout.plainOffset);
-    out.set(piece, cursor);
-    cursor += piece.length;
-    plain.fill(0);
+  } finally {
+    encWindow.fill(0);
   }
   if (cursor !== out.length) {
     out.fill(0);

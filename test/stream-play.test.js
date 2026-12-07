@@ -14,6 +14,7 @@ import {
 } from "../js/crypto.js";
 import {
   PLAY_RANGE_MAX,
+  PLAY_CONCURRENCY_MAX,
   chunksForPlainRange,
   playbackByteWindow,
   pvidChunkLayout,
@@ -62,7 +63,8 @@ describe("长视频按段解密", () => {
     const span = await decryptPvidRange(dek, across, 50, 120);
     assert.deepEqual(span.bytes, plain.subarray(50, 120));
     assert.deepEqual(chunksForPlainRange(plain.length, chunkSize, 50, 120), [1, 2, 3]);
-    assert.equal(across.reads.filter(([start]) => start !== 0).length, 3);
+    // 连续窗口一次读取后再按块解密，不再每块单独 slice。
+    assert.equal(across.reads.filter(([start]) => start !== 0).length, 1);
     assert.deepEqual(chunksForPlainRange(1_000_000_000, 1024 * 1024, 50_000_000, 50_000_100), [
       Math.floor(50_000_000 / (1024 * 1024)),
     ]);
@@ -87,6 +89,7 @@ describe("长视频按段解密", () => {
   });
 
   it("播放走分段地址，服务线程不缓存明文", () => {
+    assert.equal(PLAY_CONCURRENCY_MAX, 3);
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
     const html = readRoot("index.html");
@@ -97,6 +100,9 @@ describe("长视频按段解密", () => {
     assert.match(app, /play-media\/\$\{encodeURIComponent\(id\)\}/);
     assert.ok(play.indexOf("ensurePlayController") < play.indexOf("decryptPvidBlob"));
     assert.match(app, /decryptPvidRange/);
+    assert.match(app, /PLAY_CONCURRENCY_MAX/);
+    assert.match(app, /acquirePlayRangeSlot/);
+    assert.match(app, /releasePlayRangeSlot/);
     assert.match(app, /gitbb-play-range/);
     assert.match(app, /clearIdleTimer/);
     assert.match(html, /media-src 'self' blob:/);

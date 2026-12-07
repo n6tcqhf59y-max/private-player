@@ -995,3 +995,26 @@ button {
 #rate-range {
   width: 100%;
 }
+
+
+/* 大文件按需导出说明弹层进度条 */
+.export-stream-sheet .export-stream-progress {
+  margin: 12px 0 4px;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.25);
+  overflow: hidden;
+}
+.export-stream-sheet .export-stream-progress-bar {
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: #2f6fed;
+}
+.advanced-group > summary {
+  cursor: pointer;
+  list-style: none;
+}
+.advanced-group > summary h3 {
+  display: inline;
+}

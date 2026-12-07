@@ -15,6 +15,20 @@ export const KEY_WEBAUTHN = "webauthn";
 export const KEY_RECOVERY = "recovery";
 export const KEY_PIN_FAILS = "pinFails";
 export const KEY_RECOVERY_GUARD = "recoveryGuard";
+/** 导入任务日志（加密存放）；不改任何既有键。 */
+export const KEY_JOBS = "jobs";
+/** 诊断环形缓冲（明文数字与状态，不含文件名）。 */
+export const KEY_DIAG = "diag";
+export const MEMORY_FALLBACK_MAX_BYTES = 64 * 1024 * 1024;
+export const DIAG_MAX_EVENTS = 200;
+
+export class StorageError extends Error {
+  constructor(message, code = "IO") {
+    super(message);
+    this.name = "StorageError";
+    this.code = code;
+  }
+}
 
 let dbPromise = null;
 
@@ -151,37 +165,85 @@ function thumbKey(id) {
   return `thumb:${id}`;
 }
 
-async function writeToIdb(id, source) {
+function isQuotaError(err) {
+  if (!err) return false;
+  if (err.name === "QuotaExceededError") return true;
+  const msg = String(err.message || err);
+  return /quota|空间不足|QuotaExceeded/i.test(msg);
+}
+
+function sourceByteHint(source, options = {}) {
+  if (Number.isFinite(options.expectedBytes) && options.expectedBytes >= 0) {
+    return Number(options.expectedBytes);
+  }
+  if (source && typeof source === "object" && Number.isFinite(source.size)) {
+    return Number(source.size);
+  }
+  return null;
+}
+
+async function writeToIdb(id, source, options = {}) {
+  const hint = sourceByteHint(source, options);
+  if (hint != null && hint > MEMORY_FALLBACK_MAX_BYTES) {
+    throw new StorageError("文件过大，无法退回内存存储。", "TOO_LARGE_FOR_MEMORY");
+  }
   if (typeof source === "function") {
     const parts = [];
+    let total = 0;
     const collector = {
       write: async (chunk) => {
+        const size = chunk?.byteLength ?? chunk?.size ?? 0;
+        total += size;
+        if (total > MEMORY_FALLBACK_MAX_BYTES) {
+          throw new StorageError("文件过大，无法退回内存存储。", "TOO_LARGE_FOR_MEMORY");
+        }
         parts.push(chunk);
       },
       close: async () => {},
     };
     await source(collector);
-    await idbPutBlob(videoKey(id), new Blob(parts, { type: "application/octet-stream" }));
+    try {
+      await idbPutBlob(videoKey(id), new Blob(parts, { type: "application/octet-stream" }));
+    } catch (err) {
+      if (isQuotaError(err)) throw new StorageError("存储空间不足。", "QUOTA");
+      throw err;
+    }
     return "idb";
   }
-  await idbPutBlob(videoKey(id), source);
+  const size = Number(source?.size);
+  if (Number.isFinite(size) && size > MEMORY_FALLBACK_MAX_BYTES) {
+    throw new StorageError("文件过大，无法退回内存存储。", "TOO_LARGE_FOR_MEMORY");
+  }
+  try {
+    await idbPutBlob(videoKey(id), source);
+  } catch (err) {
+    if (isQuotaError(err)) throw new StorageError("存储空间不足。", "QUOTA");
+    throw err;
+  }
   return "idb";
 }
 
-export async function writeEncryptedVideo(id, source) {
+export async function writeEncryptedVideo(id, source, options = {}) {
+  const hint = sourceByteHint(source, options);
   if (await hasOPFS()) {
     try {
       await opfsWrite("videos", `${id}.pvid`, source);
       return "opfs";
-    } catch {
+    } catch (err) {
       try {
         await opfsRemove("videos", `${id}.pvid`);
       } catch {
         /* 忽略不完整文件 */
       }
+      if (isQuotaError(err)) throw new StorageError("存储空间不足。", "QUOTA");
+      if (hint != null && hint > MEMORY_FALLBACK_MAX_BYTES) {
+        throw new StorageError(err?.message || "无法写入本机文件存储。", "NO_OPFS");
+      }
     }
+  } else if (hint != null && hint > MEMORY_FALLBACK_MAX_BYTES) {
+    throw new StorageError("这台设备的存储不支持大文件。", "NO_OPFS");
   }
-  return writeToIdb(id, source);
+  return writeToIdb(id, source, options);
 }
 
 export async function readEncryptedVideo(id) {
@@ -276,35 +338,62 @@ async function opfsRemoveExport(tempId) {
  */
 export async function writeExportPlain(tempId, source, options = {}) {
   const fileName = sanitizeExportFileName(options.fileName || `${tempId}.bin`);
+  const hint = sourceByteHint(source, options);
   if (await hasOPFS()) {
     try {
       await opfsWriteExport(tempId, fileName, source);
       return "opfs";
-    } catch {
+    } catch (err) {
       try {
         await opfsRemoveExport(tempId);
       } catch {
         /* 忽略不完整文件 */
       }
+      if (isQuotaError(err)) throw new StorageError("存储空间不足。", "QUOTA");
+      if (hint != null && hint > MEMORY_FALLBACK_MAX_BYTES) {
+        throw new StorageError("无法写入导出暂存。", "NO_OPFS");
+      }
     }
+  } else if (hint != null && hint > MEMORY_FALLBACK_MAX_BYTES) {
+    throw new StorageError("这台设备的存储不支持大文件导出暂存。", "NO_OPFS");
   }
   if (typeof source === "function") {
     const parts = [];
+    let total = 0;
     const collector = {
       write: async (chunk) => {
+        const size = chunk?.byteLength ?? chunk?.size ?? 0;
+        total += size;
+        if (total > MEMORY_FALLBACK_MAX_BYTES) {
+          throw new StorageError("文件过大，无法退回内存存储。", "TOO_LARGE_FOR_MEMORY");
+        }
         // 流式解密会在 write 返回后清零原块，这里必须拷贝。
         parts.push(chunk instanceof Uint8Array ? chunk.slice() : chunk);
       },
       close: async () => {},
     };
     await source(collector);
-    await idbPutBlob(
-      exportPlainKey(tempId),
-      new Blob(parts, { type: options.mime || "application/octet-stream" })
-    );
+    try {
+      await idbPutBlob(
+        exportPlainKey(tempId),
+        new Blob(parts, { type: options.mime || "application/octet-stream" })
+      );
+    } catch (err) {
+      if (isQuotaError(err)) throw new StorageError("存储空间不足。", "QUOTA");
+      throw err;
+    }
     return "idb";
   }
-  await idbPutBlob(exportPlainKey(tempId), source);
+  const size = Number(source?.size);
+  if (Number.isFinite(size) && size > MEMORY_FALLBACK_MAX_BYTES) {
+    throw new StorageError("文件过大，无法退回内存存储。", "TOO_LARGE_FOR_MEMORY");
+  }
+  try {
+    await idbPutBlob(exportPlainKey(tempId), source);
+  } catch (err) {
+    if (isQuotaError(err)) throw new StorageError("存储空间不足。", "QUOTA");
+    throw err;
+  }
   return "idb";
 }
 
@@ -372,3 +461,134 @@ export async function loadSettings() {
 export async function saveSettings(settings) {
   await kvSet(KEY_SETTINGS, { ...defaultSettings(), ...settings });
 }
+
+export async function quotaFree() {
+  const est = await storageEstimate();
+  if (!est || !est.quota) return null;
+  return {
+    usage: est.usage || 0,
+    quota: est.quota || 0,
+    free: Math.max(0, (est.quota || 0) - (est.usage || 0)),
+  };
+}
+
+/** 启动时清掉旧版大文件导出遗留的 OPFS exports/* 与 IDB export-plain:*。 */
+export async function sweepLegacyExports() {
+  let removed = 0;
+  if (await hasOPFS()) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      let exportsDir;
+      try {
+        exportsDir = await root.getDirectoryHandle("exports", { create: false });
+      } catch {
+        exportsDir = null;
+      }
+      if (exportsDir) {
+        const names = [];
+        for await (const [name] of exportsDir.entries()) names.push(name);
+        for (const name of names) {
+          try {
+            await exportsDir.removeEntry(name, { recursive: true });
+            removed += 1;
+          } catch {
+            try {
+              await exportsDir.removeEntry(name);
+              removed += 1;
+            } catch {
+              /* 忽略单个失败 */
+            }
+          }
+        }
+      }
+    } catch {
+      /* OPFS 清扫失败不阻断启动 */
+    }
+  }
+  try {
+    const db = await openDb();
+    const keys = await idbReq(db.transaction(BLOB_STORE, "readonly").objectStore(BLOB_STORE).getAllKeys());
+    for (const key of keys || []) {
+      if (String(key).startsWith("export-plain:")) {
+        await idbDeleteBlob(key);
+        removed += 1;
+      }
+    }
+  } catch {
+    /* IDB 清扫失败不阻断 */
+  }
+  return removed;
+}
+
+export async function loadDiag() {
+  const saved = await kvGet(KEY_DIAG);
+  if (!saved || typeof saved !== "object") {
+    return { version: 1, bootId: null, bootCount: 0, events: [] };
+  }
+  return {
+    version: 1,
+    bootId: saved.bootId || null,
+    bootCount: Number(saved.bootCount) || 0,
+    events: Array.isArray(saved.events) ? saved.events.slice(-DIAG_MAX_EVENTS) : [],
+  };
+}
+
+export async function saveDiag(diag) {
+  const events = Array.isArray(diag?.events) ? diag.events.slice(-DIAG_MAX_EVENTS) : [];
+  await kvSet(KEY_DIAG, {
+    version: 1,
+    bootId: diag?.bootId || null,
+    bootCount: Number(diag?.bootCount) || 0,
+    events,
+  });
+}
+
+export async function appendDiagEvent(event) {
+  const diag = await loadDiag();
+  const entry = {
+    t: Date.now(),
+    ...event,
+  };
+  delete entry.fileName;
+  delete entry.name;
+  diag.events.push(entry);
+  if (diag.events.length > DIAG_MAX_EVENTS) {
+    diag.events = diag.events.slice(-DIAG_MAX_EVENTS);
+  }
+  await saveDiag(diag);
+  return diag;
+}
+
+export async function listOrphanVideos(catalogIds) {
+  const known = new Set((catalogIds || []).map(String));
+  const orphans = [];
+  if (await hasOPFS()) {
+    try {
+      const dir = await getDir("videos", false);
+      for await (const [name, handle] of dir.entries()) {
+        if (!name.endsWith(".pvid")) continue;
+        const id = name.slice(0, -5);
+        if (known.has(id)) continue;
+        let size = 0;
+        try {
+          if (handle.kind === "file") {
+            const file = await handle.getFile();
+            size = file.size;
+          }
+        } catch {
+          size = 0;
+        }
+        orphans.push({ id, name, size, backend: "opfs" });
+      }
+    } catch {
+      /* 无 videos 目录 */
+    }
+  }
+  return orphans;
+}
+
+export async function deleteOrphanVideo(id) {
+  await deleteEncryptedVideo(id);
+  await deleteEncryptedThumb(id);
+}
+
