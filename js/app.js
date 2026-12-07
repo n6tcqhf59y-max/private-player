@@ -86,10 +86,13 @@ import {
   shouldSuppressAutoLock,
   EXPORT_APPLE_LIMIT_NOTE,
   EXPORT_LARGE_DOWNLOAD_NOTE,
+  EXPORT_LARGE_KEEP_NOTE,
   EXPORT_SHARE_MAX_BYTES,
+  EXPORT_STREAM_TEMP_KEEP_MS,
   shouldShareExportFiles,
   shouldDeleteEncryptedCopyAfterHandoff,
   exportSavePanelNote,
+  exportDownloadPath,
   EXPORT_DONE_LABEL,
   chooseExportBundle,
   exportFlowFinished,
@@ -143,6 +146,7 @@ const state = {
   currentView: null,
   busy: 0,
   plainExport: null,
+  exportDownloadSession: null,
   exportShareActive: false,
   exportGen: 0,
   sheetDismiss: null,
@@ -1590,6 +1594,64 @@ function triggerPlainDownload(exp, file, downloadName) {
   link.remove();
 }
 
+function exportEntriesAreLarge(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (!list.length) return false;
+  return list.every((entry) => (Number(entry?.item?.size) || 0) > EXPORT_SHARE_MAX_BYTES);
+}
+
+function triggerExportStreamDownload(entry) {
+  if (!entry?.tempPlainId || !entry.exportName) return false;
+  if (!navigator.serviceWorker?.controller) return false;
+  const token = randomId();
+  state.exportDownloadSession = {
+    tempId: entry.tempPlainId,
+    token,
+    fileName: entry.exportName,
+    mime: entry.exportMime || "application/octet-stream",
+  };
+  const url = new URL(exportDownloadPath(entry.tempPlainId, token), location.href);
+  // 同源 URL + SW 流式输出；页面不把整份明文放进堆。
+  const frame = document.createElement("iframe");
+  frame.hidden = true;
+  frame.className = "export-download-frame";
+  frame.src = url.pathname + url.search;
+  document.body.append(frame);
+  setTimeout(() => {
+    try {
+      frame.remove();
+    } catch {
+      /* 忽略 */
+    }
+  }, EXPORT_STREAM_TEMP_KEEP_MS);
+  return true;
+}
+
+function onExportDownloadMessage(event) {
+  const data = event.data;
+  if (!data || data.type !== "gitbb-export-download") return;
+  const port = event.ports?.[0];
+  if (!port) return;
+  try {
+    const sess = state.exportDownloadSession;
+    if (!sess || sess.token !== data.token || sess.tempId !== data.tempId) {
+      port.postMessage({ error: true, status: 403 });
+      return;
+    }
+    port.postMessage({
+      ok: true,
+      fileName: sess.fileName,
+      mime: sess.mime || "application/octet-stream",
+    });
+  } catch {
+    try {
+      port.postMessage({ error: true, status: 500 });
+    } catch {
+      /* 端口已关闭 */
+    }
+  }
+}
+
 async function filesForHandoff(exp) {
   const entries =
     exp.mode === "sequential" ? [exp.entries[exp.index]].filter(Boolean) : exp.entries || [];
@@ -1611,8 +1673,34 @@ function finishLargeDownloadKeepCopy(gen) {
   state.plainExport = null;
   state.exportShareActive = false;
   state.exportBatch = null;
-  // 下载刚触发，延迟撤销 URL、暂存，避免立刻失效；不删除库里的加密副本。
-  releasePlainFile(exp, { immediate: !exp.downloadTriggered });
+  // 不删除库里加密副本。OPFS 导出暂存留给 SW 流式下载，稍后清理。
+  const temps = [];
+  for (const entry of exp.entries || []) {
+    if (entry.tempPlainId) temps.push(entry.tempPlainId);
+    entry.file = null;
+    entry.plainReady = false;
+    entry.exportName = null;
+    entry.exportMime = null;
+    entry.tempPlainId = null;
+  }
+  if (exp.url) {
+    try {
+      URL.revokeObjectURL(exp.url);
+    } catch {
+      /* 忽略 */
+    }
+  }
+  exp.url = null;
+  exp.file = null;
+  setTimeout(() => {
+    for (const id of temps) deleteExportPlain(id).catch(() => {});
+    if (
+      state.exportDownloadSession &&
+      temps.includes(state.exportDownloadSession.tempId)
+    ) {
+      state.exportDownloadSession = null;
+    }
+  }, EXPORT_STREAM_TEMP_KEEP_MS);
   closeOverlay();
   hideProgress();
 }
@@ -1629,6 +1717,32 @@ async function handoffPlainExport(gen) {
   if (targets.some((entry) => !entry || entry.session.phase !== "ready" || !exportEntryPlainReady(entry))) {
     return;
   }
+  // 大文件：按条目体积判断，走 Service Worker 流式下载，避免整份明文进堆。
+  if (exportEntriesAreLarge(targets)) {
+    if (exp.mode === "files" && targets.length > 1) {
+      exp.mode = "sequential";
+      exp.index = 0;
+      toast(EXPORT_LARGE_KEEP_NOTE);
+      showReadyToSaveSheet(gen);
+      return;
+    }
+    const entry = targets[0];
+    exp.downloadTriggered = true;
+    beginBusy();
+    let started = false;
+    try {
+      started = triggerExportStreamDownload(entry);
+    } finally {
+      endBusy();
+    }
+    if (!started) {
+      toast("无法开始下载，请关掉本页再打开后重试。加密副本仍保留");
+      return;
+    }
+    finishLargeDownloadKeepCopy(gen);
+    return;
+  }
+
   const files = await filesForHandoff(exp);
   if (!files.length) {
     toast("没能准备分享文件，加密副本仍保留");
@@ -1645,11 +1759,7 @@ async function handoffPlainExport(gen) {
   if (!preferShare && exp.mode === "files" && files.length > 1) {
     exp.mode = "sequential";
     exp.index = 0;
-    toast(
-      files.some((f) => (Number(f?.size) || 0) > EXPORT_SHARE_MAX_BYTES)
-        ? EXPORT_LARGE_DOWNLOAD_NOTE
-        : EXPORT_APPLE_LIMIT_NOTE
-    );
+    toast(EXPORT_APPLE_LIMIT_NOTE);
     showReadyToSaveSheet(gen);
     return;
   }
@@ -1682,9 +1792,7 @@ async function handoffPlainExport(gen) {
       return;
     }
   }
-  const largeDownload = !preferShare && !shouldShareExportFiles(files);
-  if (!shouldDeleteEncryptedCopyAfterHandoff({ largeDownload, outcome })) {
-    if (largeDownload) finishLargeDownloadKeepCopy(gen);
+  if (!shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: false, outcome })) {
     return;
   }
   const presented = exp.mode === "sequential" ? [exp.entries[exp.index]] : exp.entries;
@@ -2803,7 +2911,10 @@ function bindEvents() {
     }
   });
   if (navigator.serviceWorker) {
-    navigator.serviceWorker.addEventListener("message", onPlayRangeMessage);
+    navigator.serviceWorker.addEventListener("message", (event) => {
+      onPlayRangeMessage(event);
+      onExportDownloadMessage(event);
+    });
   }
   $("overlay").addEventListener("click", (ev) => {
     if (ev.target !== $("overlay")) return;

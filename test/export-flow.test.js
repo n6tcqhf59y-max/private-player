@@ -38,9 +38,11 @@ import {
   EXPORT_SHARE_MAX_BYTES,
   EXPORT_LARGE_DOWNLOAD_NOTE,
   EXPORT_LARGE_KEEP_NOTE,
+  EXPORT_STREAM_TEMP_KEEP_MS,
   shouldShareExportFiles,
   shouldDeleteEncryptedCopyAfterHandoff,
   exportSavePanelNote,
+  exportDownloadPath,
 } from "../js/export.js";
 
 const root = new URL("..", import.meta.url);
@@ -239,8 +241,9 @@ describe("大文件导出流式解密", () => {
     assert.equal(shouldShareExportFiles([new Blob([new Uint8Array(8)])]), false);
   });
 
-  it("点保存后大文件走下载：handoff 用 shouldShareExportFiles，且 materialize 不做 new File([blob])", () => {
+  it("点保存后大文件走 SW 流式下载，不 createObjectURL 整份明文", () => {
     const app = readRoot("js/app.js");
+    const sw = readRoot("sw.js");
     const handoffFn = app.slice(
       app.indexOf("async function handoffPlainExport"),
       app.indexOf("async function removePresentedExport")
@@ -249,22 +252,56 @@ describe("大文件导出流式解密", () => {
       app.indexOf("async function materializeExportFile"),
       app.indexOf("function releasePlainFile")
     );
-    const downloadFn = app.slice(
-      app.indexOf("function triggerPlainDownload"),
-      app.indexOf("async function filesForHandoff")
+    const streamFn = app.slice(
+      app.indexOf("function triggerExportStreamDownload"),
+      app.indexOf("function onExportDownloadMessage")
     );
-    assert.match(handoffFn, /shouldShareExportFiles/);
-    assert.match(handoffFn, /preferShare/);
-    assert.match(handoffFn, /EXPORT_LARGE_DOWNLOAD_NOTE/);
-    assert.match(handoffFn, /triggerPlainDownload/);
+    assert.match(handoffFn, /exportEntriesAreLarge/);
+    assert.match(handoffFn, /triggerExportStreamDownload/);
+    assert.match(handoffFn, /finishLargeDownloadKeepCopy/);
+    assert.equal(/createObjectURL/.test(handoffFn), false);
     assert.equal(/arrayBuffer\s*\(/.test(handoffFn), false);
     assert.equal(/new\s+File\s*\(\s*\[/.test(handoffFn), false);
     assert.equal(/new\s+File\s*\(\s*\[/.test(materializeFn), false);
-    assert.equal(/arrayBuffer\s*\(/.test(downloadFn), false);
-    assert.match(downloadFn, /createObjectURL/);
-    assert.match(downloadFn, /link\.download/);
-    assert.match(readRoot("js/export.js"), /EXPORT_SHARE_MAX_BYTES/);
+    assert.equal(/createObjectURL/.test(streamFn), false);
+    assert.equal(/arrayBuffer\s*\(/.test(streamFn), false);
+    assert.match(streamFn, /exportDownloadPath/);
+    assert.match(streamFn, /export-download-frame|iframe/);
+    assert.match(sw, /export-download/);
+    assert.match(sw, /file\.stream|file\.stream\s*===|typeof file\.stream/);
+    assert.match(sw, /Content-Disposition/);
+    assert.match(sw, /gitbb-export-download/);
+    assert.match(sw, /gitbb-v17/);
+    assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
+    assert.ok(EXPORT_STREAM_TEMP_KEEP_MS >= 60 * 1000);
     assert.equal(EXPORT_LARGE_DOWNLOAD_NOTE.includes("下载"), true);
+  });
+
+  it("SW 向所有 window clients 核对下载 token，iframe 至少保留到 EXPORT_STREAM_TEMP_KEEP_MS", () => {
+    const app = readRoot("js/app.js");
+    const sw = readRoot("sw.js");
+    const exportFn = sw.slice(
+      sw.indexOf("async function handleExportDownload"),
+      sw.indexOf('self.addEventListener("fetch"')
+    );
+    const askFn = sw.slice(
+      sw.indexOf("async function askAnyWindowClient"),
+      sw.indexOf("async function handlePlayRequest")
+    );
+    const streamFn = app.slice(
+      app.indexOf("function triggerExportStreamDownload"),
+      app.indexOf("function onExportDownloadMessage")
+    );
+    assert.match(sw, /async function askAnyWindowClient/);
+    assert.match(askFn, /matchAll\(\s*\{\s*type:\s*"window"/);
+    assert.match(askFn, /includeUncontrolled:\s*true/);
+    assert.match(askFn, /data\.ok/);
+    assert.match(exportFn, /askAnyWindowClient/);
+    assert.equal(/clients\.get\(\s*event\.clientId/.test(exportFn), false);
+    assert.equal(/all\[0\]/.test(exportFn), false);
+    assert.match(streamFn, /EXPORT_STREAM_TEMP_KEEP_MS/);
+    assert.equal(/120000/.test(streamFn), false);
+    assert.equal(/120\s*\*\s*1000/.test(streamFn), false);
   });
 
   it("大文件本机下载触发后不得删除库里的加密副本", () => {
@@ -285,7 +322,7 @@ describe("大文件导出流式解密", () => {
       true
     );
     assert.ok(EXPORT_LARGE_DOWNLOAD_NOTE.includes("下载"));
-    assert.ok(EXPORT_LARGE_DOWNLOAD_NOTE.includes("系统提示"));
+    assert.ok(EXPORT_LARGE_DOWNLOAD_NOTE.includes("下载完成") || EXPORT_LARGE_DOWNLOAD_NOTE.includes("系统提示"));
     assert.ok(EXPORT_LARGE_DOWNLOAD_NOTE.includes("仍会保留") || EXPORT_LARGE_DOWNLOAD_NOTE.includes("还保留"));
 
     const app = readRoot("js/app.js");
@@ -301,7 +338,7 @@ describe("大文件导出流式解密", () => {
     assert.match(handoffFn, /largeDownload/);
     assert.match(handoffFn, /finishLargeDownloadKeepCopy/);
     assert.match(keepFn, /EXPORT_LARGE_DOWNLOAD_NOTE/);
-    assert.match(keepFn, /releasePlainFile/);
+    assert.match(keepFn, /EXPORT_STREAM_TEMP_KEEP_MS|deleteExportPlain/);
     assert.equal(keepFn.includes("removePresentedExport"), false);
     assert.equal(keepFn.includes("performDelete"), false);
     assert.equal(/applyExportAction\([^)]*download-triggered/.test(keepFn), false);
@@ -317,7 +354,7 @@ describe("大文件导出流式解密", () => {
     const mixed = exportSavePanelNote([small, large]);
     assert.ok(mixed.includes(EXPORT_LARGE_KEEP_NOTE));
     assert.ok(mixed.includes(EXPORT_REMOVE_NOTE));
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /将改为/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /将开始本机下载|将改为/);
     assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /已改为/);
     assert.match(EXPORT_LARGE_KEEP_NOTE, /仍会保留/);
     assert.match(EXPORT_REMOVE_NOTE, /会立刻从 gitbb 里移除/);
@@ -534,7 +571,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v16/);
+    assert.match(sw, /gitbb-v17/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);
