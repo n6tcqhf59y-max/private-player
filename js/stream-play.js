@@ -4,6 +4,7 @@
  */
 
 export const PLAY_RANGE_MAX = 8 * 1024 * 1024;
+export const PLAY_CONCURRENCY_MAX = 3;
 
 const HEADER_BYTES = 18;
 const IV_BYTES = 12;
