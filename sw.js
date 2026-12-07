@@ -1,6 +1,6 @@
 /* 只缓存程序文件，绝不缓存用户文件。 */
 
-const CACHE = "gitbb-v19";
+const CACHE = "gitbb-v20";
 const ASSETS = [
   "./",
   "./index.html",
@@ -378,13 +378,19 @@ async function handleExportDownload(event, url) {
   let lastProgressAt = 0;
   let finished = false;
 
+  let resolveDone;
+  const donePromise = new Promise((resolve) => {
+    resolveDone = resolve;
+  });
   const record = {
     controller: null,
     sent: 0,
     total: contentLength,
     token,
     clientId: client.id,
+    client,
     aborting: false,
+    resolveDone,
   };
   activeExportStreams.set(sid, record);
 
@@ -400,6 +406,11 @@ async function handleExportDownload(event, url) {
       sent,
       detail: detail || null,
     });
+    try {
+      resolveDone?.();
+    } catch {
+      /* 忽略 */
+    }
   };
 
   const stream = new ReadableStream(
@@ -475,11 +486,7 @@ async function handleExportDownload(event, url) {
     { highWaterMark: EXPORT_QUEUE_WINDOWS }
   );
 
-  event.waitUntil(
-    (async () => {
-      /* 保持 SW 在流结束前尽量不被回收；流本身由浏览器拉。 */
-    })()
-  );
+  event.waitUntil(donePromise);
 
   return new Response(stream, { status: isPartial ? 206 : 200, headers });
 }
@@ -497,7 +504,26 @@ self.addEventListener("message", (event) => {
   } catch {
     /* 忽略 */
   }
+  if (rec.client) {
+    try {
+      rec.client.postMessage({
+        type: "gitbb-export-end",
+        sid,
+        token,
+        outcome: "cancelled",
+        sent: rec.sent || 0,
+        detail: null,
+      });
+    } catch {
+      /* 忽略 */
+    }
+  }
   activeExportStreams.delete(sid);
+  try {
+    rec.resolveDone?.();
+  } catch {
+    /* 忽略 */
+  }
 });
 
 self.addEventListener("fetch", (event) => {
