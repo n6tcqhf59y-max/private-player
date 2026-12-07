@@ -110,6 +110,47 @@ function askPage(client, payload) {
   });
 }
 
+/** 向所有 window clients 核对；有一个回复 ok 即可。不要只问 event.clientId（隐藏 iframe 没有处理函数）。 */
+async function askAnyWindowClient(payload) {
+  const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  if (!all.length) return null;
+  return new Promise((resolve, reject) => {
+    let pending = all.length;
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("timeout"));
+    }, 20000);
+    const finish = (value, isError) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (isError) reject(value);
+      else resolve(value);
+    };
+    for (const client of all) {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = (event) => {
+        const data = event.data || {};
+        if (data.ok) {
+          finish(data, false);
+          return;
+        }
+        pending -= 1;
+        if (pending <= 0) finish(data, false);
+      };
+      try {
+        client.postMessage(payload, [channel.port2]);
+      } catch {
+        pending -= 1;
+        if (pending <= 0) finish(new Error("timeout"), true);
+      }
+    }
+  });
+}
+
+
 async function handlePlayRequest(event, url) {
   const id = playMediaId(url);
   const token = url.searchParams.get("s") || "";
@@ -201,16 +242,9 @@ async function handleExportDownload(event, url) {
   const tempId = exportDownloadId(url);
   const token = url.searchParams.get("s") || "";
   if (!tempId || !token) return new Response("找不到导出文件", { status: 404 });
-  let client = null;
-  if (event.clientId) client = await self.clients.get(event.clientId);
-  if (!client) {
-    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    client = all[0] || null;
-  }
-  if (!client) return new Response("页面不在", { status: 503 });
   let reply;
   try {
-    reply = await askPage(client, {
+    reply = await askAnyWindowClient({
       type: "gitbb-export-download",
       tempId,
       token,
@@ -218,6 +252,7 @@ async function handleExportDownload(event, url) {
   } catch {
     return new Response("无法核对下载", { status: 500 });
   }
+  if (!reply) return new Response("页面不在", { status: 503 });
   if (!reply || reply.error || !reply.ok) {
     return new Response("下载已失效", { status: reply?.status === 403 ? 403 : 404 });
   }

@@ -1623,7 +1623,7 @@ function triggerExportStreamDownload(entry) {
     } catch {
       /* 忽略 */
     }
-  }, 120000);
+  }, EXPORT_STREAM_TEMP_KEEP_MS);
   return true;
 }
 

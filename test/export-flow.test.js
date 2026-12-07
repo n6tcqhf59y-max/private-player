@@ -277,6 +277,33 @@ describe("大文件导出流式解密", () => {
     assert.equal(EXPORT_LARGE_DOWNLOAD_NOTE.includes("下载"), true);
   });
 
+  it("SW 向所有 window clients 核对下载 token，iframe 至少保留到 EXPORT_STREAM_TEMP_KEEP_MS", () => {
+    const app = readRoot("js/app.js");
+    const sw = readRoot("sw.js");
+    const exportFn = sw.slice(
+      sw.indexOf("async function handleExportDownload"),
+      sw.indexOf('self.addEventListener("fetch"')
+    );
+    const askFn = sw.slice(
+      sw.indexOf("async function askAnyWindowClient"),
+      sw.indexOf("async function handlePlayRequest")
+    );
+    const streamFn = app.slice(
+      app.indexOf("function triggerExportStreamDownload"),
+      app.indexOf("function onExportDownloadMessage")
+    );
+    assert.match(sw, /async function askAnyWindowClient/);
+    assert.match(askFn, /matchAll\(\s*\{\s*type:\s*"window"/);
+    assert.match(askFn, /includeUncontrolled:\s*true/);
+    assert.match(askFn, /data\.ok/);
+    assert.match(exportFn, /askAnyWindowClient/);
+    assert.equal(/clients\.get\(\s*event\.clientId/.test(exportFn), false);
+    assert.equal(/all\[0\]/.test(exportFn), false);
+    assert.match(streamFn, /EXPORT_STREAM_TEMP_KEEP_MS/);
+    assert.equal(/120000/.test(streamFn), false);
+    assert.equal(/120\s*\*\s*1000/.test(streamFn), false);
+  });
+
   it("大文件本机下载触发后不得删除库里的加密副本", () => {
     assert.equal(
       shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "download-triggered" }),
