@@ -13,6 +13,7 @@ import {
   decryptPvidRange,
   parsePvidHeader,
   PVID_HEADER_SIZE,
+  CHUNK_SIZE,
   CryptoError,
 } from "./crypto.js";
 import {
@@ -38,6 +39,17 @@ import {
   storageEstimate,
   loadSettings,
   saveSettings,
+  hasOPFS,
+  sweepLegacyExports,
+  quotaFree,
+  StorageError,
+  KEY_JOBS,
+  appendDiagEvent,
+  loadDiag,
+  saveDiag,
+  listOrphanVideos,
+  deleteOrphanVideo,
+  MEMORY_FALLBACK_MAX_BYTES,
 } from "./storage.js";
 import { buildBackupBlob, parseBackupBlob, openBackupWithPassword } from "./backup.js";
 import { createPlayQueue, nextShuffleQueue } from "./queue.js";
@@ -86,11 +98,24 @@ import {
   shouldSuppressAutoLock,
   EXPORT_APPLE_LIMIT_NOTE,
   EXPORT_LARGE_KEEP_NOTE,
-  EXPORT_LARGE_SAVE_PREPARING_STATUS,
-  EXPORT_LARGE_SAVE_READY_NOTE,
   EXPORT_SHARE_MAX_BYTES,
   EXPORT_STREAM_TEMP_KEEP_MS,
-  largeSavePreparingLines,
+  EXPORT_START_TIMEOUT_MS,
+  EXPORT_SESSION_HARD_CAP_MS,
+  EXPORT_HIDDEN_SUPPRESS_MAX_MS,
+  MSG_EXPORT_OPEN,
+  MSG_EXPORT_RANGE,
+  MSG_EXPORT_STARTED,
+  MSG_EXPORT_PROGRESS,
+  MSG_EXPORT_END,
+  MSG_EXPORT_ABORT,
+  createRateMeter,
+  reduceExportStream,
+  exportStreamStatusLines,
+  exportFailText,
+  isExportStreamTerminal,
+  syntheticPlainBytes,
+  randomToken16,
   shouldShareExportFiles,
   shouldDeleteEncryptedCopyAfterHandoff,
   exportSavePanelNote,
@@ -149,6 +174,11 @@ const state = {
   busy: 0,
   plainExport: null,
   exportDownloadSession: null,
+  exportStream: null,
+  exportStreamFrame: null,
+  exportStreamTimers: null,
+  exportRateMeter: null,
+  exportWakeLock: null,
   exportShareActive: false,
   exportGen: 0,
   sheetDismiss: null,
@@ -177,10 +207,17 @@ function endBusy() {
 }
 
 function canAutoLock() {
+  const stream = state.exportStream;
+  const streamActive = Boolean(
+    stream &&
+      (stream.state === "starting" || stream.state === "streaming" || stream.state === "stalled")
+  );
   if (
     shouldSuppressAutoLock({
       exportShareActive: state.exportShareActive,
       exportDownloadActive: Boolean(state.exportDownloadSession),
+      exportStreamActive: streamActive,
+      exportHiddenMs: exportHiddenMs(),
       busy: state.busy,
     })
   ) {
@@ -395,6 +432,9 @@ function resumeIdleClock() {
 }
 
 async function lock(_reason) {
+  if (state.exportStream && !isExportStreamTerminal(state.exportStream.state)) {
+    await cancelExportStream("lock");
+  }
   if (state.plainExport) abortPlainExport("lock");
   if (!state.unlocked && state.currentView !== "view-player") {
     stopPlayback();
@@ -436,6 +476,7 @@ async function loadCatalog() {
 async function afterUnlock() {
   state.unlocked = true;
   await loadCatalog();
+  await sweepIncompleteImports();
   await loadThumbnails();
   try {
     const result = await requestPersist();
@@ -937,7 +978,7 @@ function captureThumb(file, timeoutMs = 8000) {
     video.playsInline = true;
     video.setAttribute("playsinline", "");
     video.setAttribute("webkit-playsinline", "");
-    video.preload = "auto";
+    video.preload = (Number(file?.size) || 0) >= 1024 * 1024 * 1024 ? "metadata" : "auto";
     let settled = false;
     const finish = (result) => {
       if (settled) return;
@@ -1241,11 +1282,30 @@ function plainExportWarningBody(items) {
   remove.className = "alert alert-danger";
   remove.textContent = exportSavePanelNote(list);
   wrap.append(lead, warn, remove);
-  const large = list.filter((item) => item.size > LARGE_FILE_BYTES);
-  if (large.length) {
+  if (allLargeExportItems(list)) {
     const big = document.createElement("p");
-    big.textContent = `${large.map((item) => item.name || "未命名视频").join("、")} 体积较大，解密时会占用较多内存，iPhone 可能内存不足。`;
+    big.textContent =
+      "将直接保存，不会先在手机上生成一份明文副本。软件里的原视频会保留。请保持屏幕常亮并留在本应用。";
     wrap.append(big);
+    const needSpace = list.some((item) => (Number(item.size) || 0) >= 1024 * 1024 * 1024);
+    if (needSpace) {
+      const space = document.createElement("p");
+      const biggest = Math.max(...list.map((item) => Number(item.size) || 0));
+      space.textContent = `请确认 iPhone 可用空间大于 ${formatBytes(biggest + 1024 * 1024 * 1024)}（设置 › 通用 › iPhone 储存空间）。`;
+      wrap.append(space);
+    }
+    if (!navigator.wakeLock?.request) {
+      const wl = document.createElement("p");
+      wl.textContent = "若常自动锁屏，可临时把系统自动锁定设为永不。";
+      wrap.append(wl);
+    }
+  } else {
+    const large = list.filter((item) => item.size > LARGE_FILE_BYTES);
+    if (large.length) {
+      const big = document.createElement("p");
+      big.textContent = `${large.map((item) => item.name || "未命名视频").join("、")} 体积较大，请保持屏幕常亮并留在本应用。`;
+      wrap.append(big);
+    }
   }
   return wrap;
 }
@@ -1387,11 +1447,15 @@ function startPlainExport(items) {
     },
     actions: [
       {
-        label: "开始导出",
+        label: allLargeExportItems(resolved) ? "开始保存" : "开始导出",
         className: "btn-primary",
         onClick: () => {
           exitSelectMode();
           if (!state.exportBatch?.ids?.length) return;
+          if (allLargeExportItems(resolved)) {
+            beginLargeExportBatch();
+            return;
+          }
           decryptExportBatch();
         },
       },
@@ -1411,6 +1475,16 @@ function probeShareFiles(items) {
     const mime = exportContentType(item.name, item.mime);
     return new File([new Uint8Array([0])], exportFileName(item.name, mime), { type: mime });
   });
+}
+
+async function beginLargeExportBatch() {
+  const ids = state.exportBatch?.ids || [];
+  const items = ids
+    .map((id) => state.catalog.videos.find((video) => video.id === id))
+    .filter(Boolean);
+  if (!items.length) return;
+  state.exportBatch = { ids: items.map((item) => item.id), index: 0 };
+  await startLargeExportStream(items[0]);
 }
 
 async function decryptExportBatch() {
@@ -1611,163 +1685,452 @@ function exportEntriesAreLarge(entries) {
   return list.every((entry) => (Number(entry?.item?.size) || 0) > EXPORT_SHARE_MAX_BYTES);
 }
 
-function triggerExportStreamDownload(entry) {
-  if (!entry?.tempPlainId || !entry.exportName) return false;
-  if (!navigator.serviceWorker?.controller) return false;
-  const token = randomId();
-  state.exportDownloadSession = {
-    tempId: entry.tempPlainId,
-    token,
-    fileName: entry.exportName,
-    mime: entry.exportMime || "application/octet-stream",
-    size: Number(entry.item?.size) || 0,
-    readyShown: false,
-  };
-  const url = new URL(exportDownloadPath(entry.tempPlainId, token), location.href);
-  // 同源 URL + SW 流式输出；页面不把整份明文放进堆。
-  const frame = document.createElement("iframe");
-  frame.hidden = true;
-  frame.className = "export-download-frame";
-  frame.src = url.pathname + url.search;
-  document.body.append(frame);
-  setTimeout(() => {
+/* ==== on-demand large export stream (injected) ==== */
+
+function exportHiddenMs() {
+  const sess = state.exportStream;
+  if (!sess || sess.hiddenSince == null) return 0;
+  return Date.now() - sess.hiddenSince + (Number(sess.hiddenTotalMs) || 0);
+}
+
+function isLargeExportItem(item) {
+  return (Number(item?.size) || 0) > EXPORT_SHARE_MAX_BYTES;
+}
+
+function allLargeExportItems(items) {
+  const list = Array.isArray(items) ? items : [];
+  return list.length > 0 && list.every(isLargeExportItem);
+}
+
+async function tryExportWakeLock() {
+  try {
+    if (!("wakeLock" in navigator) || !navigator.wakeLock?.request) return false;
+    state.exportWakeLock = await navigator.wakeLock.request("screen");
+    state.exportWakeLock.addEventListener?.("release", () => {
+      if (state.exportWakeLock) state.exportWakeLock = null;
+    });
+    return true;
+  } catch {
+    state.exportWakeLock = null;
+    return false;
+  }
+}
+
+async function releaseExportWakeLock() {
+  try {
+    await state.exportWakeLock?.release?.();
+  } catch {
+    /* 忽略 */
+  }
+  state.exportWakeLock = null;
+}
+
+function clearExportStreamTimers() {
+  if (state.exportStreamTimers?.stall) clearInterval(state.exportStreamTimers.stall);
+  if (state.exportStreamTimers?.hardCap) clearTimeout(state.exportStreamTimers.hardCap);
+  if (state.exportStreamTimers?.start) clearTimeout(state.exportStreamTimers.start);
+  state.exportStreamTimers = null;
+}
+
+function endExportStreamSession(reason) {
+  clearExportStreamTimers();
+  releaseExportWakeLock();
+  const frame = state.exportStreamFrame;
+  state.exportStreamFrame = null;
+  if (frame) {
     try {
       frame.remove();
     } catch {
       /* 忽略 */
     }
-  }, EXPORT_STREAM_TEMP_KEEP_MS);
-  return true;
+  }
+  if (state.exportStream) {
+    state.exportStream = null;
+  }
+  if (reason) bumpActivity();
 }
 
-function onExportDownloadMessage(event) {
+function applyExportStreamEvent(event) {
+  if (!state.exportStream) return null;
+  state.exportStream = reduceExportStream(state.exportStream, event);
+  return state.exportStream;
+}
+
+function renderExportStreamSheet() {
+  const sess = state.exportStream;
+  if (!sess) return;
+  if (sess.sheetHidden && !isExportStreamTerminal(sess.state)) return;
+  const wakeLockOk = Boolean(state.exportWakeLock);
+  const view = exportStreamStatusLines(sess, { wakeLockOk });
+  const wrap = document.createElement("div");
+  wrap.className = "export-stream-sheet";
+  for (const line of view.lines) {
+    const p = document.createElement("p");
+    p.textContent = line;
+    wrap.append(p);
+  }
+  if (!isExportStreamTerminal(sess.state) && Number(sess.plainSize) > 0) {
+    const barWrap = document.createElement("div");
+    barWrap.className = "export-stream-progress";
+    const bar = document.createElement("div");
+    bar.className = "export-stream-progress-bar";
+    const pct = Math.max(0, Math.min(100, Math.round((view.progressRatio || 0) * 100)));
+    bar.style.width = `${pct}%`;
+    barWrap.append(bar);
+    wrap.append(barWrap);
+  }
+  const actions = [];
+  if (sess.state === "stalled") {
+    actions.push({
+      label: "重试",
+      className: "btn-primary",
+      keepOpen: true,
+      onClick: () => retryExportStream(),
+    });
+    actions.push({
+      label: "取消",
+      className: "btn-ghost",
+      onClick: () => cancelExportStream("user-cancel"),
+    });
+  } else if (sess.state === "interrupted" || (sess.state === "failed" && sess.failReason !== "lock" && sess.failReason !== "no-controller")) {
+    actions.push({
+      label: "重新保存",
+      className: "btn-primary",
+      keepOpen: true,
+      onClick: () => retryExportStream(),
+    });
+    actions.push({
+      label: "关闭",
+      className: "btn-ghost",
+      onClick: () => endExportStreamSession("close"),
+    });
+  } else if (isExportStreamTerminal(sess.state)) {
+    actions.push({
+      label: "确定",
+      className: "btn-primary",
+      onClick: () => endExportStreamSession("done"),
+    });
+  } else {
+    actions.push({
+      label: "取消保存",
+      className: "btn-ghost",
+      onClick: () => cancelExportStream("user-cancel"),
+    });
+    actions.push({
+      label: "知道了",
+      className: "btn-primary",
+      keepOpen: true,
+      onClick: () => {
+        sess.sheetHidden = true;
+        closeOverlay();
+      },
+    });
+  }
+  openSheet({
+    title: view.title,
+    body: wrap,
+    persist: !isExportStreamTerminal(sess.state) && sess.state !== "stalled",
+    actions,
+  });
+}
+
+async function cancelExportStream(reason = "user-cancel") {
+  const sess = state.exportStream;
+  if (!sess) return;
+  try {
+    navigator.serviceWorker?.controller?.postMessage({
+      type: MSG_EXPORT_ABORT,
+      sid: sess.sid,
+      token: sess.token,
+    });
+  } catch {
+    /* 忽略 */
+  }
+  applyExportStreamEvent({
+    type: reason === "lock" ? "lock" : "cancel",
+    failReason: reason,
+    at: Date.now(),
+  });
+  renderExportStreamSheet();
+  endExportStreamSession(reason);
+}
+
+async function retryExportStream() {
+  const sess = state.exportStream;
+  if (!sess?.item) return;
+  const item = sess.item;
+  applyExportStreamEvent({ type: "retry", at: Date.now() });
+  endExportStreamSession(null);
+  await startLargeExportStream(item);
+}
+
+async function readPlainWindow(session, start, endExclusive) {
+  if (!session?.blob || !state.dekKey) {
+    throw Object.assign(new Error("NO_SESSION"), { code: "NO_SESSION" });
+  }
+  if (!state.unlocked) {
+    throw Object.assign(new Error("LOCKED"), { code: "LOCKED" });
+  }
+  const from = Math.max(0, Number(start) || 0);
+  const to = Math.max(from, Number(endExclusive) || 0);
+  const result = await decryptPvidRange(state.dekKey, session.blob, from, to, {
+    header: session.header || null,
+  });
+  session.header = result.header;
+  if (session.item?.synthetic) {
+    const expected = syntheticPlainBytes(from, to - from, result.header.chunkSize || CHUNK_SIZE);
+    for (let i = 0; i < expected.length; i += 1) {
+      if (result.bytes[i] !== expected[i]) {
+        throw Object.assign(new Error("解密校验失败"), { code: "DECRYPT_FAIL" });
+      }
+    }
+  }
+  return result;
+}
+
+function onExportOpenMessage(event) {
   const data = event.data;
-  if (!data || data.type !== "gitbb-export-download") return;
+  if (!data || data.type !== MSG_EXPORT_OPEN) return;
   const port = event.ports?.[0];
   if (!port) return;
   try {
-    const sess = state.exportDownloadSession;
-    if (!sess || sess.token !== data.token || sess.tempId !== data.tempId) {
+    const sess = state.exportStream;
+    if (!sess || sess.sid !== data.sid || sess.token !== data.token) {
       port.postMessage({ error: true, status: 403 });
       return;
     }
     port.postMessage({
       ok: true,
       fileName: sess.fileName,
-      mime: sess.mime || "application/octet-stream",
+      mime: sess.mime,
+      plainSize: sess.plainSize,
+      encSize: sess.encSize,
+      chunkSize: sess.chunkSize,
     });
   } catch {
     try {
       port.postMessage({ error: true, status: 500 });
     } catch {
-      /* 端口已关闭 */
+      /* 忽略 */
     }
   }
 }
 
-async function filesForHandoff(exp) {
-  const entries =
-    exp.mode === "sequential" ? [exp.entries[exp.index]].filter(Boolean) : exp.entries || [];
-  const files = [];
-  for (const entry of entries) {
-    if (!exportEntryPlainReady(entry) || entry.session.phase !== "ready") return [];
-    const file = await materializeExportFile(entry);
-    if (!file) return [];
-    files.push(file);
+function onExportRangeMessage(event) {
+  const data = event.data;
+  if (!data || data.type !== MSG_EXPORT_RANGE) return;
+  const port = event.ports?.[0];
+  if (!port) return;
+  const sess = state.exportStream;
+  if (!sess || sess.sid !== data.sid || sess.token !== data.token) {
+    port.postMessage({ error: true, status: 403, code: "NO_SESSION" });
+    return;
   }
-  return files;
+  const run = async () => {
+    try {
+      if (!state.unlocked || !state.dekKey) {
+        port.postMessage({ error: true, status: 403, code: "LOCKED" });
+        return;
+      }
+      const start = Number(data.start) || 0;
+      const endExclusive = Number(data.endExclusive) || 0;
+      if (!(endExclusive > start) || start < 0 || endExclusive > sess.plainSize) {
+        port.postMessage({ error: true, status: 400, code: "RANGE_INVALID" });
+        return;
+      }
+      const result = await readPlainWindow(sess, start, endExclusive);
+      const bytes = result.bytes;
+      port.postMessage({ ok: true, start, end: endExclusive, bytes }, [bytes.buffer]);
+    } catch (err) {
+      const code =
+        err?.code === "LOCKED"
+          ? "LOCKED"
+          : err?.code === "DECRYPT_FAIL"
+            ? "DECRYPT_FAIL"
+            : err?.code === "BAD_PVID"
+              ? "BAD_PVID"
+              : "IO";
+      port.postMessage({ error: true, status: 500, code });
+    }
+  };
+  run();
 }
 
-function appendExportSaveLines(wrap, lines) {
-  for (const line of lines) {
-    const p = document.createElement("p");
-    p.textContent = line;
-    wrap.append(p);
+function onExportProgressMessage(event) {
+  const data = event.data;
+  if (!data || data.type !== MSG_EXPORT_PROGRESS) return;
+  const sess = state.exportStream;
+  if (!sess || sess.sid !== data.sid || sess.token !== data.token) return;
+  const at = Number(data.at) || Date.now();
+  const sent = Number(data.sent) || 0;
+  if (!state.exportRateMeter) state.exportRateMeter = createRateMeter();
+  const meter = state.exportRateMeter.update(sent, at);
+  const etaSec = state.exportRateMeter.etaSec(Math.max(0, (Number(data.total) || sess.plainSize) - sent));
+  applyExportStreamEvent({
+    type: "progress",
+    sent,
+    at,
+    rateBps: meter.rateBps,
+    etaSec,
+  });
+  if (!sess.sheetHidden) renderExportStreamSheet();
+}
+
+function onExportEndMessage(event) {
+  const data = event.data;
+  if (!data || data.type !== MSG_EXPORT_END) return;
+  const sess = state.exportStream;
+  if (!sess || sess.sid !== data.sid || sess.token !== data.token) return;
+  applyExportStreamEvent({
+    type: "end",
+    outcome: data.outcome || "complete",
+    sent: data.sent,
+    failReason: data.outcome === "error" ? "sw-gone" : data.outcome === "cancelled" ? "download-cancelled" : null,
+    at: Date.now(),
+  });
+  if (state.exportStream) state.exportStream.sheetHidden = false;
+  renderExportStreamSheet();
+  if (isExportStreamTerminal(state.exportStream?.state)) {
+    clearExportStreamTimers();
+    releaseExportWakeLock();
   }
-}
-
-function showLargeSavePreparingSheet() {
-  const sess = state.exportDownloadSession;
-  const wrap = document.createElement("div");
-  appendExportSaveLines(wrap, largeSavePreparingLines(sess?.size));
-  const status = document.createElement("p");
-  status.className = "export-save-status";
-  status.textContent = EXPORT_LARGE_SAVE_PREPARING_STATUS;
-  wrap.append(status);
-  openSheet({
-    title: "正在准备保存",
-    body: wrap,
-    persist: true,
-    onDismiss: null,
-    actions: [{ label: "知道了", className: "btn-ghost", onClick: () => {} }],
-  });
-}
-
-function showLargeSaveReadySheet() {
-  const sess = state.exportDownloadSession;
-  const wrap = document.createElement("div");
-  appendExportSaveLines(wrap, largeSavePreparingLines(sess?.size));
-  const status = document.createElement("p");
-  status.className = "export-save-status";
-  status.textContent = EXPORT_LARGE_SAVE_READY_NOTE;
-  wrap.append(status);
-  openSheet({
-    title: "可以去选保存位置",
-    body: wrap,
-    persist: false,
-    onDismiss: null,
-    actions: [{ label: "确定", className: "btn-primary", onClick: () => {} }],
-  });
 }
 
 function onExportDownloadStarted(event) {
   const data = event.data;
-  if (!data || data.type !== "gitbb-export-download-started") return;
-  const sess = state.exportDownloadSession;
-  if (!sess || sess.token !== data.token || sess.tempId !== data.tempId) return;
-  if (sess.readyShown) return;
-  sess.readyShown = true;
-  showLargeSaveReadySheet();
+  if (!data || data.type !== MSG_EXPORT_STARTED) return;
+  const sess = state.exportStream;
+  if (!sess) return;
+  if (data.sid && sess.sid !== data.sid) return;
+  if (data.token && sess.token !== data.token) return;
+  if (state.exportStreamTimers?.start) {
+    clearTimeout(state.exportStreamTimers.start);
+    state.exportStreamTimers.start = null;
+  }
+  applyExportStreamEvent({ type: "started", at: Number(data.at) || Date.now() });
+  if (!sess.sheetHidden) renderExportStreamSheet();
 }
 
-function finishLargeDownloadKeepCopy(gen) {
-  const exp = state.plainExport;
-  if (!exp || exp.gen !== gen) return;
-  state.exportGen += 1;
-  state.plainExport = null;
-  state.exportShareActive = false;
-  state.exportBatch = null;
-  // 不删除库里加密副本。OPFS 导出暂存留给 SW 流式下载，稍后清理。
-  const temps = [];
-  for (const entry of exp.entries || []) {
-    if (entry.tempPlainId) temps.push(entry.tempPlainId);
-    entry.file = null;
-    entry.plainReady = false;
-    entry.exportName = null;
-    entry.exportMime = null;
-    entry.tempPlainId = null;
+async function preflightLargeExport(item) {
+  if (!navigator.serviceWorker?.controller) return "no-controller";
+  if (!(await hasOPFS())) return "no-opfs";
+  const enc = await readEncryptedVideo(item.id);
+  if (!enc) return "enc-missing";
+  let header;
+  try {
+    const headerBuf = new Uint8Array(await enc.slice(0, 18).arrayBuffer());
+    header = parsePvidHeader(headerBuf);
+  } catch {
+    return "bad-pvid";
   }
-  if (exp.url) {
+  if (!(header.originalSize > 0)) return "bad-pvid";
+  if (state.exportStream && !isExportStreamTerminal(state.exportStream.state)) {
+    return "start-timeout";
+  }
+  return { enc, header };
+}
+
+async function startLargeExportStream(item) {
+  if (!item?.id || !state.unlocked || !state.dekKey) {
+    toast("应用已锁定，未开始保存");
+    return;
+  }
+  if (state.plainExport) abortPlainExport("cancel", { silent: true });
+  if (state.currentView === "view-player") {
     try {
-      URL.revokeObjectURL(exp.url);
+      stopPlayback();
     } catch {
       /* 忽略 */
     }
   }
-  exp.url = null;
-  exp.file = null;
-  setTimeout(() => {
-    for (const id of temps) deleteExportPlain(id).catch(() => {});
-    if (
-      state.exportDownloadSession &&
-      temps.includes(state.exportDownloadSession.tempId)
-    ) {
-      state.exportDownloadSession = null;
-    }
-  }, EXPORT_STREAM_TEMP_KEEP_MS);
-  hideProgress();
-  showLargeSavePreparingSheet();
+  beginBusy();
+  let pre;
+  try {
+    pre = await preflightLargeExport(item);
+  } finally {
+    endBusy();
+  }
+  if (typeof pre === "string") {
+    openSheet({
+      title: "无法开始保存",
+      body: exportFailText(pre),
+      actions: [{ label: "确定", className: "btn-primary" }],
+    });
+    return;
+  }
+  const { enc, header } = pre;
+  const mime = exportContentType(item.name, item.mime);
+  const fileName = exportFileName(item.name, mime);
+  const sid = randomToken16();
+  const token = randomToken16();
+  const wakeLockOk = await tryExportWakeLock();
+  state.exportRateMeter = createRateMeter();
+  state.exportStream = {
+    sid,
+    token,
+    videoId: item.id,
+    item,
+    fileName,
+    mime,
+    plainSize: header.originalSize,
+    encSize: enc.size,
+    chunkSize: header.chunkSize,
+    blob: enc,
+    header,
+    state: "preflight",
+    failReason: null,
+    startedAt: null,
+    firstByteAt: null,
+    lastProgressAt: null,
+    sentBytes: 0,
+    rateBps: null,
+    etaSec: null,
+    hiddenSince: null,
+    hiddenTotalMs: 0,
+    attempt: 1,
+    swStartedAt: null,
+    sheetHidden: false,
+  };
+  applyExportStreamEvent({ type: "start", at: Date.now() });
+  renderExportStreamSheet();
+  if ((Number(header.originalSize) || 0) >= 1024 * 1024 * 1024) {
+    /* 空间提示已在警告弹层写过；这里只保证状态文案里有常亮提示 */
+  }
+  if (!wakeLockOk) {
+    /* 文案由 exportStreamStatusLines 处理 */
+  }
+  const url = new URL(exportDownloadPath(sid, token), location.href);
+  const frame = document.createElement("iframe");
+  frame.hidden = true;
+  frame.className = "export-download-frame";
+  frame.src = url.pathname + url.search;
+  document.body.append(frame);
+  state.exportStreamFrame = frame;
+  state.exportStreamTimers = {
+    start: setTimeout(() => {
+      if (!state.exportStream || state.exportStream.sid !== sid) return;
+      if (state.exportStream.state === "starting") {
+        applyExportStreamEvent({ type: "fail", failReason: "start-timeout", at: Date.now() });
+        state.exportStream.sheetHidden = false;
+        renderExportStreamSheet();
+        endExportStreamSession("start-timeout");
+      }
+    }, EXPORT_START_TIMEOUT_MS),
+    stall: setInterval(() => {
+      if (!state.exportStream || state.exportStream.sid !== sid) return;
+      if (document.hidden) return;
+      applyExportStreamEvent({ type: "stall-check", at: Date.now() });
+      if (state.exportStream.state === "stalled" && !state.exportStream.sheetHidden) {
+        renderExportStreamSheet();
+      }
+    }, 5000),
+    hardCap: setTimeout(() => {
+      if (!state.exportStream || state.exportStream.sid !== sid) return;
+      cancelExportStream("sw-gone");
+    }, EXPORT_SESSION_HARD_CAP_MS),
+  };
 }
+
 
 async function handoffPlainExport(gen) {
 
@@ -1781,29 +2144,11 @@ async function handoffPlainExport(gen) {
   if (targets.some((entry) => !entry || entry.session.phase !== "ready" || !exportEntryPlainReady(entry))) {
     return;
   }
-  // 大文件：按条目体积判断，走 Service Worker 流式下载，避免整份明文进堆。
+  // 大文件：改为按需解密直出（兼容旧「请点保存」面板）。
   if (exportEntriesAreLarge(targets)) {
-    if (exp.mode === "files" && targets.length > 1) {
-      exp.mode = "sequential";
-      exp.index = 0;
-      toast(EXPORT_LARGE_KEEP_NOTE);
-      showReadyToSaveSheet(gen);
-      return;
-    }
     const entry = targets[0];
-    exp.downloadTriggered = true;
-    beginBusy();
-    let started = false;
-    try {
-      started = triggerExportStreamDownload(entry);
-    } finally {
-      endBusy();
-    }
-    if (!started) {
-      toast("无法开始下载，请关掉本页再打开后重试。加密副本仍保留");
-      return;
-    }
-    finishLargeDownloadKeepCopy(gen);
+    abortPlainExport("cancel", { silent: true });
+    await startLargeExportStream(entry.item);
     return;
   }
 
@@ -1947,6 +2292,65 @@ function openExportHelp() {
   });
 }
 
+
+async function sweepIncompleteImports() {
+  try {
+    const packed = asBytes(await kvGet(KEY_JOBS));
+    if (!packed || !state.dekKey) return;
+    let jobs;
+    try {
+      jobs = await decryptJson(state.dekKey, packed);
+    } catch {
+      await kvDelete(KEY_JOBS);
+      return;
+    }
+    const imports = Array.isArray(jobs?.imports) ? jobs.imports : [];
+    const known = new Set(state.catalog.videos.map((v) => v.id));
+    let cleaned = 0;
+    for (const job of imports) {
+      if (job?.state === "running" && job.videoId && !known.has(job.videoId)) {
+        await deleteEncryptedVideo(job.videoId);
+        await deleteEncryptedThumb(job.videoId);
+        cleaned += 1;
+      }
+    }
+    if (cleaned) toast("上次导入被中断，已清理未完成部分，请重新导入");
+    await kvDelete(KEY_JOBS);
+  } catch {
+    /* 忽略 */
+  }
+}
+
+async function rememberImportJob(videoId, size) {
+  try {
+    await kvSet(
+      KEY_JOBS,
+      await encryptJson(state.dekKey, {
+        version: 1,
+        imports: [
+          {
+            jobId: randomId(),
+            videoId,
+            size: Number(size) || 0,
+            startedAt: Date.now(),
+            state: "running",
+          },
+        ],
+      })
+    );
+  } catch {
+    /* 忽略 */
+  }
+}
+
+async function clearImportJob(videoId) {
+  try {
+    await kvDelete(KEY_JOBS);
+  } catch {
+    /* 忽略 */
+  }
+}
+
 async function importFiles(fileList) {
   const files = [...fileList].filter(isVideoFile);
   if (!files.length) {
@@ -1958,13 +2362,29 @@ async function importFiles(fileList) {
     const names = large.map((f) => `${f.name}（${formatBytes(f.size)}）`).join("、");
     const ok = await confirmDialog(
       "文件较大",
-      `${names} 体积较大。播放时需要在内存中解密，iPhone 可能内存不足。仍要导入吗？`,
+      `${names} 较大。导入期间请保持屏幕常亮并留在本应用，约需几分钟。导入需要大约同等大小的可用空间；从“照片”选取时系统可能还会先复制一份临时文件。`,
       { confirmLabel: "继续导入" }
+    );
+    if (!ok) return;
+  }
+  const free = await quotaFree();
+  const need = files.reduce((sum, f) => sum + (Number(f.size) || 0), 0) * 1.05 + 256 * 1024 * 1024;
+  if (free && free.free < need) {
+    const ok = await confirmDialog(
+      "空间可能不足",
+      `估算还需要约 ${formatBytes(need)}，当前来源配额大约还剩 ${formatBytes(free.free)}。仍要尝试吗？`,
+      { confirmLabel: "仍要尝试" }
     );
     if (!ok) return;
   }
   let imported = 0;
   let failureMessage = "";
+  let importWake = null;
+  try {
+    if (navigator.wakeLock?.request) importWake = await navigator.wakeLock.request("screen");
+  } catch {
+    importWake = null;
+  }
   beginBusy();
   try {
     for (let i = 0; i < files.length; i++) {
@@ -1975,31 +2395,43 @@ async function importFiles(fileList) {
         i / files.length
       );
       const id = randomId();
+      await rememberImportJob(id, file.size);
       let duration = null;
       let thumbBlob = null;
       try {
-        const meta = await captureThumb(file);
+        const meta = await captureThumb(file, file.size >= 1024 * 1024 * 1024 ? 8000 : 8000);
         duration = meta.duration;
         thumbBlob = meta.blob;
       } catch {
         /* 缩略图可选 */
       }
       try {
-        await writeEncryptedVideo(id, async (writable) => {
-          await encryptBlobChunked(state.dekKey, file, (chunk) => writable.write(chunk), {
-            onProgress: (done, total) => {
-              const base = i / files.length;
-              const part = total ? done / total : 1;
-              showProgress(
-                `正在导入 ${i + 1} / ${files.length}`,
-                `${file.name}（${formatBytes(done)} / ${formatBytes(total)}）`,
-                base + part / files.length
-              );
-            },
-          });
-        });
+        await writeEncryptedVideo(
+          id,
+          async (writable) => {
+            await encryptBlobChunked(state.dekKey, file, (chunk) => writable.write(chunk), {
+              onProgress: (done, total) => {
+                const base = i / files.length;
+                const part = total ? done / total : 1;
+                showProgress(
+                  `正在导入 ${i + 1} / ${files.length}`,
+                  `${file.name}（${formatBytes(done)} / ${formatBytes(total)}）`,
+                  base + part / files.length
+                );
+              },
+            });
+          },
+          { expectedBytes: Math.ceil((Number(file.size) || 0) * 1.05) + 64 }
+        );
       } catch (err) {
         await deleteEncryptedVideo(id);
+        await clearImportJob(id);
+        if (err?.code === "QUOTA" || err?.name === "QuotaExceededError") {
+          throw new Error(`空间不足，需要约 ${formatBytes(file.size)}。`);
+        }
+        if (err?.code === "NO_OPFS" || err?.code === "TOO_LARGE_FOR_MEMORY") {
+          throw new Error(err.message || "这台设备的存储不支持该大文件。");
+        }
         throw err;
       }
       const encFile = await readEncryptedVideo(id);
@@ -2024,6 +2456,7 @@ async function importFiles(fileList) {
         duration,
         hasThumb: Boolean(thumbBlob),
       });
+      await clearImportJob(id);
       await persistCatalog();
       imported += 1;
     }
@@ -2033,6 +2466,8 @@ async function importFiles(fileList) {
   } finally {
     hideProgress();
     $("file-import").value = "";
+    try { await importWake?.release?.(); } catch { /* 忽略 */ }
+    importWake = null;
     endBusy();
   }
   if (imported) renderLibrary();
@@ -2118,7 +2553,13 @@ async function loadCurrentVideo(autoplay) {
       state.videoObjectUrl = URL.createObjectURL(plainBlob);
       video.src = state.videoObjectUrl;
     } else {
-      throw new Error("这部视频较长，请再打开一次页面后再播放。");
+      hideProgress();
+      openSheet({
+        title: "需要重新打开",
+        body: "这部视频较长。请划掉应用再打开一次，不会丢任何视频。",
+        actions: [{ label: "确定", className: "btn-primary" }],
+      });
+      return;
     }
     $("btn-prev").disabled = !state.playQueue.hasPrev();
     $("btn-next").disabled = !state.playQueue.hasNext();
@@ -2471,9 +2912,18 @@ async function handleBackupFile(file) {
       const meta = metaById.get(item.id) || { name: "恢复的视频", size: 0, mime: "video/mp4" };
       showProgress("正在合并备份", meta.name || item.id, i / total);
       const newId = randomId();
-      const plain = await decryptPvidBlob(opened.dekKey, item.encBlob, {
-        mime: meta.mime || "application/octet-stream",
-      });
+      let plain;
+      try {
+        plain = await decryptPvidBlob(opened.dekKey, item.encBlob, {
+          mime: meta.mime || "application/octet-stream",
+        });
+      } catch (err) {
+        if (err?.code === "TOO_LARGE") {
+          toast("这个视频太大，请用其他方式恢复");
+          continue;
+        }
+        throw err;
+      }
       await writeEncryptedVideo(newId, async (writable) => {
         await encryptBlobChunked(state.dekKey, plain, (chunk) => writable.write(chunk));
       });
@@ -2575,6 +3025,16 @@ function updateFaceUnlockButton() {
 
 async function refreshSettingsPane() {
   $("setting-autolock").value = String(IDLE_LOCK_MS);
+  const ver = $("diag-cache-version");
+  if (ver) {
+    try {
+      const keys = await caches.keys();
+      const hit = keys.find((k) => /^gitbb-v\d+/.test(k)) || keys[0];
+      ver.textContent = hit || "未知";
+    } catch {
+      ver.textContent = "未知";
+    }
+  }
   const est = await storageEstimate();
   $("storage-usage").textContent = est
     ? `${formatBytes(est.usage)} / ${formatBytes(est.quota)}`
@@ -2761,6 +3221,109 @@ function openLocalFilePicker(input) {
   input.click();
 }
 
+
+async function createSyntheticVideo() {
+  if (!state.unlocked || !state.dekKey) {
+    toast("请先解锁");
+    return;
+  }
+  const sel = $("diag-synth-size");
+  const gb = Number(sel?.value) || 1;
+  const size = gb * 1024 * 1024 * 1024;
+  if (!(await hasOPFS())) {
+    openSheet({
+      title: "暂不支持",
+      body: "这台设备的存储不支持大文件写入。",
+      actions: [{ label: "确定", className: "btn-primary" }],
+    });
+    return;
+  }
+  const ok = await confirmDialog(
+    "生成合成测试文件？",
+    `将写入约 ${gb} GB 的合成数据（确定性模式字节，不是真实视频）。请保持屏幕常亮并留在本应用。`,
+    { confirmLabel: "开始生成" }
+  );
+  if (!ok) return;
+  const id = randomId();
+  beginBusy();
+  try {
+    await rememberImportJob(id, size);
+    const chunkSize = CHUNK_SIZE;
+    const fake = {
+      size,
+      slice(start, end) {
+        const a = Math.max(0, start | 0);
+        const b = Math.min(size, end == null ? size : end | 0);
+        const bytes = syntheticPlainBytes(a, Math.max(0, b - a), chunkSize);
+        return {
+          arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        };
+      },
+    };
+    await writeEncryptedVideo(
+      id,
+      async (writable) => {
+        await encryptBlobChunked(state.dekKey, fake, (chunk) => writable.write(chunk), {
+          chunkSize,
+          onProgress: (done, total) => {
+            showProgress(
+              "正在生成合成文件",
+              `${formatBytes(done)} / ${formatBytes(total)}`,
+              total ? done / total : 0
+            );
+          },
+        });
+      },
+      { expectedBytes: Math.ceil(size * 1.05) + 64 }
+    );
+    const encFile = await readEncryptedVideo(id);
+    state.catalog.videos.unshift({
+      id,
+      name: `合成测试 ${gb}GB.mp4`,
+      size,
+      encSize: encFile ? encFile.size : 0,
+      mime: "video/mp4",
+      createdAt: new Date().toISOString(),
+      importedAt: new Date().toISOString(),
+      duration: null,
+      hasThumb: false,
+      synthetic: true,
+    });
+    await persistCatalog();
+    await clearImportJob(id);
+    hideProgress();
+    toast(`已生成合成测试 ${gb}GB`);
+    renderLibrary();
+  } catch (err) {
+    hideProgress();
+    await deleteEncryptedVideo(id).catch(() => {});
+    await clearImportJob(id);
+    toast(err?.message || "生成失败");
+  } finally {
+    endBusy();
+  }
+}
+
+async function cleanupOrphanVideos() {
+  if (!state.unlocked) {
+    toast("请先解锁");
+    return;
+  }
+  const orphans = await listOrphanVideos(state.catalog.videos.map((v) => v.id));
+  if (!orphans.length) {
+    toast("没有发现孤儿文件");
+    return;
+  }
+  const body = orphans.map((o) => `${o.id}（${formatBytes(o.size)}）`).join("\n");
+  const ok = await confirmDialog(`清理 ${orphans.length} 个孤儿文件？`, body, {
+    confirmLabel: "删除这些残留",
+    danger: true,
+  });
+  if (!ok) return;
+  for (const o of orphans) await deleteOrphanVideo(o.id);
+  toast(`已清理 ${orphans.length} 个孤儿文件`);
+}
+
 function bindEvents() {
   ensureFolderGrid();
   $("btn-gate-back").addEventListener("click", gateBack);
@@ -2848,6 +3411,8 @@ function bindEvents() {
   $("btn-export").addEventListener("click", exportBackup);
   $("btn-export-help").addEventListener("click", openExportHelp);
   $("btn-restore").addEventListener("click", () => askBackupAndRestore("merge"));
+  $("btn-diag-synth")?.addEventListener("click", () => createSyntheticVideo());
+  $("btn-diag-orphans")?.addEventListener("click", () => cleanupOrphanVideos());
   $("btn-persist").addEventListener("click", async () => {
     const result = await requestPersist();
     state.persist = result;
@@ -2955,6 +3520,17 @@ function bindEvents() {
   document.addEventListener("pointerdown", bumpActivity, { passive: true });
   document.addEventListener("keydown", bumpActivity);
   document.addEventListener("visibilitychange", () => {
+    appendDiagEvent({ kind: "visibility", hidden: document.hidden }).catch(() => {});
+    if (state.exportStream && !isExportStreamTerminal(state.exportStream.state)) {
+      if (document.hidden) {
+        if (state.exportStream.hiddenSince == null) state.exportStream.hiddenSince = Date.now();
+      } else if (state.exportStream.hiddenSince != null) {
+        state.exportStream.hiddenTotalMs =
+          (Number(state.exportStream.hiddenTotalMs) || 0) + (Date.now() - state.exportStream.hiddenSince);
+        state.exportStream.hiddenSince = null;
+        state.exportRateMeter?.noteHiddenGap?.();
+      }
+    }
     if (document.hidden) {
       if (!state.unlocked && (state.dekBytes || state.pendingPin)) {
         dropKeys();
@@ -2977,7 +3553,10 @@ function bindEvents() {
   if (navigator.serviceWorker) {
     navigator.serviceWorker.addEventListener("message", (event) => {
       onPlayRangeMessage(event);
-      onExportDownloadMessage(event);
+      onExportOpenMessage(event);
+      onExportRangeMessage(event);
+      onExportProgressMessage(event);
+      onExportEndMessage(event);
       onExportDownloadStarted(event);
     });
   }
@@ -2996,7 +3575,7 @@ async function registerSw() {
     const hadController = Boolean(navigator.serviceWorker.controller);
     navigator.serviceWorker.addEventListener("controllerchange", () => {
       if (!hadController) return;
-      if (state.unlocked || state.plainExport || state.exportShareActive || state.busy > 0) return;
+      if (state.unlocked || state.plainExport || state.exportShareActive || state.exportStream || state.busy > 0) return;
       try {
         if (sessionStorage.getItem("pp-sw-reload") === "1") return;
         sessionStorage.setItem("pp-sw-reload", "1");
@@ -3023,6 +3602,20 @@ async function boot() {
   if (!(await isSecureAppContext())) {
     showView("view-insecure");
     return;
+  }
+  try {
+    const diag = await loadDiag();
+    diag.bootCount = (Number(diag.bootCount) || 0) + 1;
+    diag.bootId = randomId();
+    await saveDiag(diag);
+    await appendDiagEvent({ kind: "boot", bootCount: diag.bootCount });
+  } catch {
+    /* 诊断失败不阻断 */
+  }
+  try {
+    await sweepLegacyExports();
+  } catch {
+    /* 清扫失败不阻断 */
   }
   registerSw();
   state.settings = await loadSettings();
