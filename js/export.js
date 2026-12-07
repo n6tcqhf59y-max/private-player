@@ -52,6 +52,53 @@ const PRESENTED = new Set(["share-resolved", "share-aborted", "download-triggere
  * 只把文件交给系统分享。
  * iPhone 存到「文件」时，会把 share 的 title 或 text 另存成一个「文本」。
  */
+/** 超过此大小不用 Web Share，以免 iOS 把整段明文拷进内存杀页。 */
+export const EXPORT_SHARE_MAX_BYTES = 32 * 1024 * 1024;
+
+export const EXPORT_LARGE_DOWNLOAD_NOTE =
+  "文件较大，已改为本机下载。请在系统提示里保存。软件里的原文件仍会保留。";
+
+/** 点「保存到系统」之前的说明：将改为下载，库里原文件仍会保留。不要写成已经下载完。 */
+export const EXPORT_LARGE_KEEP_NOTE =
+  "文件较大，将改为本机下载。请在系统提示里保存。软件里的原文件仍会保留。";
+
+/**
+ * 「请点保存」及同类导出说明：大文件走本机下载并保留副本，小文件仍用移除说明。
+ * 混选时两句都给出，以免小文件仍走 Web Share 时丢掉原移除说明。
+ */
+export function exportSavePanelNote(items) {
+  const list = Array.isArray(items) ? items : items ? [items] : [];
+  const hasLarge = list.some((item) => (Number(item?.size) || 0) > EXPORT_SHARE_MAX_BYTES);
+  const hasSmall = list.some((item) => (Number(item?.size) || 0) <= EXPORT_SHARE_MAX_BYTES);
+  if (hasLarge && hasSmall) return `${EXPORT_LARGE_KEEP_NOTE}${EXPORT_REMOVE_NOTE}`;
+  if (hasLarge) return EXPORT_LARGE_KEEP_NOTE;
+  return EXPORT_REMOVE_NOTE;
+}
+
+/**
+ * 大文件或非 File 对象时不要走 Web Share（会整包进堆）。
+ * files[].size 只读元数据，不会读内容。
+ */
+export function shouldShareExportFiles(files) {
+  const list = Array.isArray(files) ? files : [];
+  if (!list.length) return false;
+  for (const file of list) {
+    if (!file) return false;
+    if (typeof File !== "undefined" && !(file instanceof File)) return false;
+    if ((Number(file.size) || 0) > EXPORT_SHARE_MAX_BYTES) return false;
+  }
+  return true;
+}
+
+/**
+ * 大文件本机下载无法确认是否存成功，不得删除库里的加密副本。
+ * 小文件 Web Share（含取消）以及小文件 download-triggered 仍按原规则删除。
+ */
+export function shouldDeleteEncryptedCopyAfterHandoff({ largeDownload = false, outcome } = {}) {
+  if (largeDownload) return false;
+  return PRESENTED.has(outcome);
+}
+
 export function shareFilesPayload(files) {
   return { files };
 }

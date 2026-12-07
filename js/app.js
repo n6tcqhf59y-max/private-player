@@ -85,6 +85,11 @@ import {
   plainUrlRevokeDelayMs,
   shouldSuppressAutoLock,
   EXPORT_APPLE_LIMIT_NOTE,
+  EXPORT_LARGE_DOWNLOAD_NOTE,
+  EXPORT_SHARE_MAX_BYTES,
+  shouldShareExportFiles,
+  shouldDeleteEncryptedCopyAfterHandoff,
+  exportSavePanelNote,
   EXPORT_DONE_LABEL,
   chooseExportBundle,
   exportFlowFinished,
@@ -1128,18 +1133,9 @@ async function materializeExportFile(entry) {
   if (!entry?.tempPlainId || !entry.exportName) return null;
   const staged = await readExportPlain(entry.tempPlainId, { fileName: entry.exportName });
   if (!staged) return null;
-  // OPFS getFile() 已是最终文件名的磁盘 File，直接用，勿再 new File([staged])。
-  if (typeof File !== "undefined" && staged instanceof File) {
-    entry.file = staged;
-    return staged;
-  }
-  // 无 OPFS 的 IDB 回退仍可能是 Blob，只能在用户点保存后才包装（可能占内存）。
-  const file = new File([staged], entry.exportName, {
-    type: entry.exportMime || staged.type || "application/octet-stream",
-    lastModified: entry.exportLastModified || Date.now(),
-  });
-  entry.file = file;
-  return file;
+  // OPFS getFile() 是磁盘 File；IDB 回退可能是 Blob。二者都直接用，禁止再包装拷贝整段明文。
+  entry.file = staged;
+  return staged;
 }
 
 function releasePlainFile(exp, { immediate }) {
@@ -1150,6 +1146,7 @@ function releasePlainFile(exp, { immediate }) {
     downloadTriggered: Boolean(exp.downloadTriggered),
     immediate,
   });
+  const temps = [];
   for (const entry of exp.entries || []) {
     entry.file = null;
     entry.plainReady = false;
@@ -1158,14 +1155,21 @@ function releasePlainFile(exp, { immediate }) {
     const tempId = entry.tempPlainId;
     if (tempId) {
       entry.tempPlainId = null;
-      deleteExportPlain(tempId).catch(() => {});
+      temps.push(tempId);
     }
   }
+  const dropTemps = () => {
+    for (const id of temps) deleteExportPlain(id).catch(() => {});
+  };
   exp.file = null;
   exp.url = null;
-  if (!url || delay == null) return;
-  if (delay === 0) URL.revokeObjectURL(url);
-  else setTimeout(() => URL.revokeObjectURL(url), delay);
+  if (delay == null) return;
+  const later = () => {
+    if (url) URL.revokeObjectURL(url);
+    dropTemps();
+  };
+  if (delay === 0) later();
+  else setTimeout(later, delay);
 }
 
 function abortPlainExport(reason, { silent = false } = {}) {
@@ -1220,7 +1224,7 @@ function plainExportWarningBody(items) {
   warn.textContent = PLAIN_EXPORT_WARNING;
   const remove = document.createElement("p");
   remove.className = "alert alert-danger";
-  remove.textContent = EXPORT_REMOVE_NOTE;
+  remove.textContent = exportSavePanelNote(list);
   wrap.append(lead, warn, remove);
   const large = list.filter((item) => item.size > LARGE_FILE_BYTES);
   if (large.length) {
@@ -1287,7 +1291,7 @@ function confirmDelete(item) {
   lead.textContent = `将从本机删除「${name}」。删除后无法恢复，除非你有备份。`;
   const warn = document.createElement("p");
   warn.className = "alert alert-danger";
-  warn.textContent = `${PLAIN_EXPORT_WARNING}${EXPORT_REMOVE_NOTE}`;
+  warn.textContent = `${PLAIN_EXPORT_WARNING}${exportSavePanelNote(item)}`;
   wrap.append(lead, warn);
   openSheet({
     title: "删除这部视频？",
@@ -1534,8 +1538,13 @@ function showReadyToSaveSheet(gen) {
   }
   const wrap = document.createElement("div");
   const lead = document.createElement("p");
+  const noteItems = sequential ? [current?.item] : exp.entries.map((entry) => entry.item);
+  const panelNote = exportSavePanelNote(noteItems);
+  const allLarge = noteItems.every((item) => (Number(item?.size) || 0) > EXPORT_SHARE_MAX_BYTES);
   if (sequential) {
-    lead.textContent = `${EXPORT_APPLE_LIMIT_NOTE}第 ${exp.index + 1} / ${exp.entries.length}：「${exportEntryDisplayName(current)}」已解密。请点「保存到系统…」。面板打开后只移除这一个。`;
+    lead.textContent = allLarge
+      ? `${EXPORT_APPLE_LIMIT_NOTE}第 ${exp.index + 1} / ${exp.entries.length}：「${exportEntryDisplayName(current)}」已解密。请点「保存到系统…」。`
+      : `${EXPORT_APPLE_LIMIT_NOTE}第 ${exp.index + 1} / ${exp.entries.length}：「${exportEntryDisplayName(current)}」已解密。请点「保存到系统…」。面板打开后只移除这一个。`;
   } else if (exp.entries.length === 1) {
     lead.textContent = `「${exportEntryDisplayName(exp.entries[0])}」已在本机解密。请点一次「保存到系统…」。这是原视频。网页应用不能直接写回相册。`;
   } else {
@@ -1543,7 +1552,7 @@ function showReadyToSaveSheet(gen) {
   }
   const warn = document.createElement("p");
   warn.className = "alert alert-danger";
-  warn.textContent = `${PLAIN_EXPORT_WARNING}${EXPORT_REMOVE_NOTE}`;
+  warn.textContent = `${PLAIN_EXPORT_WARNING}${panelNote}`;
   wrap.append(lead, warn);
   openSheet({
     title: "请点保存",
@@ -1594,7 +1603,22 @@ async function filesForHandoff(exp) {
   return files;
 }
 
+function finishLargeDownloadKeepCopy(gen) {
+  const exp = state.plainExport;
+  if (!exp || exp.gen !== gen) return;
+  toast(EXPORT_LARGE_DOWNLOAD_NOTE);
+  state.exportGen += 1;
+  state.plainExport = null;
+  state.exportShareActive = false;
+  state.exportBatch = null;
+  // 下载刚触发，延迟撤销 URL、暂存，避免立刻失效；不删除库里的加密副本。
+  releasePlainFile(exp, { immediate: !exp.downloadTriggered });
+  closeOverlay();
+  hideProgress();
+}
+
 async function handoffPlainExport(gen) {
+
   const exp = state.plainExport;
   if (!exp || exp.gen !== gen || exp.sharing || !exp.entries?.length) return;
   if (!state.unlocked || !state.dekKey) {
@@ -1617,18 +1641,30 @@ async function handoffPlainExport(gen) {
     showReadyToSaveSheet(gen);
     return;
   }
+  const preferShare = canShareFiles(files) && shouldShareExportFiles(files);
+  if (!preferShare && exp.mode === "files" && files.length > 1) {
+    exp.mode = "sequential";
+    exp.index = 0;
+    toast(
+      files.some((f) => (Number(f?.size) || 0) > EXPORT_SHARE_MAX_BYTES)
+        ? EXPORT_LARGE_DOWNLOAD_NOTE
+        : EXPORT_APPLE_LIMIT_NOTE
+    );
+    showReadyToSaveSheet(gen);
+    return;
+  }
   exp.sharing = true;
   state.exportShareActive = true;
   beginBusy();
   let outcome = null;
   let failed = null;
   try {
-    if (canShareFiles(files)) {
+    if (preferShare) {
       await navigator.share(shareFilesPayload(files));
       outcome = "share-resolved";
     } else {
       const first = targets[0];
-      triggerPlainDownload(exp, files[0], first?.exportName || files[0].name);
+      triggerPlainDownload(exp, files[0], first?.exportName || files[0].name || "export.bin");
       outcome = "download-triggered";
     }
   } catch (err) {
@@ -1645,6 +1681,11 @@ async function handoffPlainExport(gen) {
       toast("系统分享没有打开，请再点一次。加密副本仍保留");
       return;
     }
+  }
+  const largeDownload = !preferShare && !shouldShareExportFiles(files);
+  if (!shouldDeleteEncryptedCopyAfterHandoff({ largeDownload, outcome })) {
+    if (largeDownload) finishLargeDownloadKeepCopy(gen);
+    return;
   }
   const presented = exp.mode === "sequential" ? [exp.entries[exp.index]] : exp.entries;
   for (const entry of presented) {

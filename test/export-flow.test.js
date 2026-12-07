@@ -35,6 +35,12 @@ import {
   remainingAfterStop,
   shouldSuppressAutoLock,
   uniqueExportIds,
+  EXPORT_SHARE_MAX_BYTES,
+  EXPORT_LARGE_DOWNLOAD_NOTE,
+  EXPORT_LARGE_KEEP_NOTE,
+  shouldShareExportFiles,
+  shouldDeleteEncryptedCopyAfterHandoff,
+  exportSavePanelNote,
 } from "../js/export.js";
 
 const root = new URL("..", import.meta.url);
@@ -212,9 +218,131 @@ describe("大文件导出流式解密", () => {
     assert.match(app, /exportEntryPlainReady/);
     assert.match(handoffFn, /filesForHandoff/);
     assert.match(materializeFn, /readExportPlain/);
-    assert.match(materializeFn, /staged instanceof File/);
-    assert.match(materializeFn, /勿再 new File/);
+    assert.equal(/new\s+File\s*\(\s*\[/.test(materializeFn), false);
+    assert.equal(/arrayBuffer\s*\(/.test(materializeFn), false);
     assert.match(app, /link\.download\s*=\s*downloadName/);
+  });
+
+  it("大文件不应走 Web Share，避免整段明文进堆", () => {
+    assert.equal(EXPORT_SHARE_MAX_BYTES, 32 * 1024 * 1024);
+    assert.equal(shouldShareExportFiles([]), false);
+    const small = new File([new Uint8Array(16)], "a.mp4", { type: "video/mp4" });
+    assert.equal(shouldShareExportFiles([small]), true);
+    const large = {
+      name: "big.mp4",
+      size: EXPORT_SHARE_MAX_BYTES + 1,
+      type: "video/mp4",
+    };
+    Object.setPrototypeOf(large, File.prototype);
+    assert.equal(shouldShareExportFiles([large]), false);
+    assert.equal(shouldShareExportFiles([small, large]), false);
+    assert.equal(shouldShareExportFiles([new Blob([new Uint8Array(8)])]), false);
+  });
+
+  it("点保存后大文件走下载：handoff 用 shouldShareExportFiles，且 materialize 不做 new File([blob])", () => {
+    const app = readRoot("js/app.js");
+    const handoffFn = app.slice(
+      app.indexOf("async function handoffPlainExport"),
+      app.indexOf("async function removePresentedExport")
+    );
+    const materializeFn = app.slice(
+      app.indexOf("async function materializeExportFile"),
+      app.indexOf("function releasePlainFile")
+    );
+    const downloadFn = app.slice(
+      app.indexOf("function triggerPlainDownload"),
+      app.indexOf("async function filesForHandoff")
+    );
+    assert.match(handoffFn, /shouldShareExportFiles/);
+    assert.match(handoffFn, /preferShare/);
+    assert.match(handoffFn, /EXPORT_LARGE_DOWNLOAD_NOTE/);
+    assert.match(handoffFn, /triggerPlainDownload/);
+    assert.equal(/arrayBuffer\s*\(/.test(handoffFn), false);
+    assert.equal(/new\s+File\s*\(\s*\[/.test(handoffFn), false);
+    assert.equal(/new\s+File\s*\(\s*\[/.test(materializeFn), false);
+    assert.equal(/arrayBuffer\s*\(/.test(downloadFn), false);
+    assert.match(downloadFn, /createObjectURL/);
+    assert.match(downloadFn, /link\.download/);
+    assert.match(readRoot("js/export.js"), /EXPORT_SHARE_MAX_BYTES/);
+    assert.equal(EXPORT_LARGE_DOWNLOAD_NOTE.includes("下载"), true);
+  });
+
+  it("大文件本机下载触发后不得删除库里的加密副本", () => {
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "download-triggered" }),
+      false
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: false, outcome: "download-triggered" }),
+      true
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: false, outcome: "share-resolved" }),
+      true
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: false, outcome: "share-aborted" }),
+      true
+    );
+    assert.ok(EXPORT_LARGE_DOWNLOAD_NOTE.includes("下载"));
+    assert.ok(EXPORT_LARGE_DOWNLOAD_NOTE.includes("系统提示"));
+    assert.ok(EXPORT_LARGE_DOWNLOAD_NOTE.includes("仍会保留") || EXPORT_LARGE_DOWNLOAD_NOTE.includes("还保留"));
+
+    const app = readRoot("js/app.js");
+    const handoffFn = app.slice(
+      app.indexOf("async function handoffPlainExport"),
+      app.indexOf("async function removePresentedExport")
+    );
+    const keepFn = app.slice(
+      app.indexOf("function finishLargeDownloadKeepCopy"),
+      app.indexOf("async function handoffPlainExport")
+    );
+    assert.match(handoffFn, /shouldDeleteEncryptedCopyAfterHandoff/);
+    assert.match(handoffFn, /largeDownload/);
+    assert.match(handoffFn, /finishLargeDownloadKeepCopy/);
+    assert.match(keepFn, /EXPORT_LARGE_DOWNLOAD_NOTE/);
+    assert.match(keepFn, /releasePlainFile/);
+    assert.equal(keepFn.includes("removePresentedExport"), false);
+    assert.equal(keepFn.includes("performDelete"), false);
+    assert.equal(/applyExportAction\([^)]*download-triggered/.test(keepFn), false);
+  });
+
+  it("大文件请点保存面板不用移除说明，小文件仍用原 EXPORT_REMOVE_NOTE", () => {
+    const small = { name: "a.mp4", size: 1024 };
+    const large = { name: "b.mp4", size: EXPORT_SHARE_MAX_BYTES + 1 };
+    assert.equal(exportSavePanelNote(small), EXPORT_REMOVE_NOTE);
+    assert.equal(exportSavePanelNote([small]), EXPORT_REMOVE_NOTE);
+    assert.equal(exportSavePanelNote(large), EXPORT_LARGE_KEEP_NOTE);
+    assert.equal(exportSavePanelNote([large]), EXPORT_LARGE_KEEP_NOTE);
+    const mixed = exportSavePanelNote([small, large]);
+    assert.ok(mixed.includes(EXPORT_LARGE_KEEP_NOTE));
+    assert.ok(mixed.includes(EXPORT_REMOVE_NOTE));
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /将改为/);
+    assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /已改为/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /仍会保留/);
+    assert.match(EXPORT_REMOVE_NOTE, /会立刻从 gitbb 里移除/);
+    assert.notEqual(EXPORT_LARGE_KEEP_NOTE, EXPORT_LARGE_DOWNLOAD_NOTE);
+
+    const app = readRoot("js/app.js");
+    const warningFn = app.slice(
+      app.indexOf("function plainExportWarningBody"),
+      app.indexOf("function updateSelectBar")
+    );
+    const deleteFn = app.slice(
+      app.indexOf("function confirmDelete"),
+      app.indexOf("async function performDelete")
+    );
+    const sheetFn = app.slice(
+      app.indexOf("function showReadyToSaveSheet"),
+      app.indexOf("function triggerPlainDownload")
+    );
+    assert.match(warningFn, /exportSavePanelNote\(list\)/);
+    assert.match(deleteFn, /exportSavePanelNote\(item\)/);
+    assert.match(sheetFn, /exportSavePanelNote\(noteItems\)/);
+    assert.equal(warningFn.includes("remove.textContent = EXPORT_REMOVE_NOTE"), false);
+    assert.equal(deleteFn.includes("${PLAIN_EXPORT_WARNING}${EXPORT_REMOVE_NOTE}"), false);
+    assert.equal(sheetFn.includes("${PLAIN_EXPORT_WARNING}${EXPORT_REMOVE_NOTE}"), false);
+    assert.equal((app.match(/exportSavePanelNote\(/g) || []).length, 3);
   });
 });
 
