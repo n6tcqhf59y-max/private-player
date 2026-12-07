@@ -9,6 +9,7 @@ import {
   decryptBytes,
   encryptBlobChunked,
   decryptPvidBlob,
+  decryptPvidToWritable,
   decryptPvidRange,
   parsePvidHeader,
   PVID_HEADER_SIZE,
@@ -30,6 +31,9 @@ import {
   writeEncryptedThumb,
   readEncryptedThumb,
   deleteEncryptedThumb,
+  writeExportPlain,
+  readExportPlain,
+  deleteExportPlain,
   requestPersist,
   storageEstimate,
   loadSettings,
@@ -1111,6 +1115,33 @@ function exportStillCurrent(gen) {
   return Boolean(state.unlocked && state.dekKey && state.plainExport && state.plainExport.gen === gen);
 }
 
+
+function exportEntryPlainReady(entry) {
+  return Boolean(entry && entry.plainReady && entry.tempPlainId && entry.exportName);
+}
+
+function exportEntryDisplayName(entry) {
+  return entry?.exportName || entry?.file?.name || "未命名视频";
+}
+
+async function materializeExportFile(entry) {
+  if (!entry?.tempPlainId || !entry.exportName) return null;
+  const staged = await readExportPlain(entry.tempPlainId, { fileName: entry.exportName });
+  if (!staged) return null;
+  // OPFS getFile() 已是最终文件名的磁盘 File，直接用，勿再 new File([staged])。
+  if (typeof File !== "undefined" && staged instanceof File) {
+    entry.file = staged;
+    return staged;
+  }
+  // 无 OPFS 的 IDB 回退仍可能是 Blob，只能在用户点保存后才包装（可能占内存）。
+  const file = new File([staged], entry.exportName, {
+    type: entry.exportMime || staged.type || "application/octet-stream",
+    lastModified: entry.exportLastModified || Date.now(),
+  });
+  entry.file = file;
+  return file;
+}
+
 function releasePlainFile(exp, { immediate }) {
   if (!exp) return;
   const url = exp.url;
@@ -1119,6 +1150,17 @@ function releasePlainFile(exp, { immediate }) {
     downloadTriggered: Boolean(exp.downloadTriggered),
     immediate,
   });
+  for (const entry of exp.entries || []) {
+    entry.file = null;
+    entry.plainReady = false;
+    entry.exportName = null;
+    entry.exportMime = null;
+    const tempId = entry.tempPlainId;
+    if (tempId) {
+      entry.tempPlainId = null;
+      deleteExportPlain(tempId).catch(() => {});
+    }
+  }
   exp.file = null;
   exp.url = null;
   if (!url || delay == null) return;
@@ -1424,24 +1466,39 @@ async function decryptExportEntry(index, gen, options = {}) {
     if (!exportStillCurrent(gen)) return false;
     if (!enc) throw new Error("加密文件丢失，可能已被系统清理。");
     const mime = exportContentType(entry.item.name, entry.item.mime);
-    const plainBlob = await decryptPvidBlob(state.dekKey, enc, {
-      mime,
-      onProgress: (done, total) => {
-        if (!exportStillCurrent(gen)) return;
-        showProgress(
-          "正在本机解密",
-          `${prefix}第 ${label}（${formatBytes(done)} / ${formatBytes(total || entry.item.size || 0)}）`,
-          total ? done / total : 0
-        );
-      },
-    });
-    if (!exportStillCurrent(gen)) return false;
     const name = exportFileName(entry.item.name, mime);
     const parsedTime = Date.parse(entry.item.createdAt || "");
-    entry.file = new File([plainBlob], name, {
-      type: mime,
-      lastModified: Number.isFinite(parsedTime) ? parsedTime : Date.now(),
-    });
+    const tempId = randomId();
+    entry.tempPlainId = tempId;
+    entry.exportName = name;
+    entry.exportMime = mime;
+    entry.exportLastModified = Number.isFinite(parsedTime) ? parsedTime : Date.now();
+    entry.plainReady = false;
+    entry.file = null;
+    await writeExportPlain(
+      tempId,
+      async (writable) => {
+        await decryptPvidToWritable(state.dekKey, enc, writable, {
+          onProgress: (done, total) => {
+            if (!exportStillCurrent(gen)) return;
+            showProgress(
+              "正在本机解密",
+              `${prefix}第 ${label}（${formatBytes(done)} / ${formatBytes(total || entry.item.size || 0)}）`,
+              total ? done / total : 0
+            );
+          },
+        });
+      },
+      { fileName: name, mime }
+    );
+    if (!exportStillCurrent(gen)) {
+      entry.tempPlainId = null;
+      entry.plainReady = false;
+      deleteExportPlain(tempId).catch(() => {});
+      return false;
+    }
+    // 弹出「请点保存」前不 readExportPlain / new File，避免整段明文再进内存。
+    entry.plainReady = true;
     const ready = applyExportAction(entry.session, { type: "decrypt-ok" });
     if (ready.rejected || ready.deleteEncryptedCopy || !exportStillCurrent(gen)) {
       abortPlainExport("decrypt-fail");
@@ -1471,16 +1528,16 @@ function showReadyToSaveSheet(gen) {
   const sequential = exp.mode === "sequential";
   const current = sequential ? exp.entries[exp.index] : null;
   if (sequential) {
-    if (!current?.file || current.session.phase !== "ready") return;
-  } else if (exp.entries.some((entry) => !entry.file || entry.session.phase !== "ready")) {
+    if (!exportEntryPlainReady(current) || current.session.phase !== "ready") return;
+  } else if (exp.entries.some((entry) => !exportEntryPlainReady(entry) || entry.session.phase !== "ready")) {
     return;
   }
   const wrap = document.createElement("div");
   const lead = document.createElement("p");
   if (sequential) {
-    lead.textContent = `${EXPORT_APPLE_LIMIT_NOTE}第 ${exp.index + 1} / ${exp.entries.length}：「${current.file.name}」已解密。请点「保存到系统…」。面板打开后只移除这一个。`;
+    lead.textContent = `${EXPORT_APPLE_LIMIT_NOTE}第 ${exp.index + 1} / ${exp.entries.length}：「${exportEntryDisplayName(current)}」已解密。请点「保存到系统…」。面板打开后只移除这一个。`;
   } else if (exp.entries.length === 1) {
-    lead.textContent = `「${exp.entries[0].file.name}」已在本机解密。请点一次「保存到系统…」。这是原视频。网页应用不能直接写回相册。`;
+    lead.textContent = `「${exportEntryDisplayName(exp.entries[0])}」已在本机解密。请点一次「保存到系统…」。这是原视频。网页应用不能直接写回相册。`;
   } else {
     lead.textContent = `这 ${exp.entries.length} 个视频已在本机解密。请点一次「保存到系统…」，它们会一起出现在同一次系统分享里。`;
   }
@@ -1510,13 +1567,13 @@ function showReadyToSaveSheet(gen) {
   });
 }
 
-function triggerPlainDownload(exp, file) {
+function triggerPlainDownload(exp, file, downloadName) {
   const url = URL.createObjectURL(file);
   exp.url = url;
   exp.downloadTriggered = true;
   const link = document.createElement("a");
   link.href = url;
-  link.download = file.name;
+  link.download = downloadName || file.name || "export.bin";
   link.rel = "noopener";
   link.className = "export-download-link";
   document.body.append(link);
@@ -1524,12 +1581,17 @@ function triggerPlainDownload(exp, file) {
   link.remove();
 }
 
-function filesForHandoff(exp) {
-  if (exp.mode === "sequential") {
-    const file = exp.entries[exp.index]?.file;
-    return file ? [file] : [];
+async function filesForHandoff(exp) {
+  const entries =
+    exp.mode === "sequential" ? [exp.entries[exp.index]].filter(Boolean) : exp.entries || [];
+  const files = [];
+  for (const entry of entries) {
+    if (!exportEntryPlainReady(entry) || entry.session.phase !== "ready") return [];
+    const file = await materializeExportFile(entry);
+    if (!file) return [];
+    files.push(file);
   }
-  return exp.entries.map((entry) => entry.file).filter(Boolean);
+  return files;
 }
 
 async function handoffPlainExport(gen) {
@@ -1540,8 +1602,10 @@ async function handoffPlainExport(gen) {
     return;
   }
   const targets = exp.mode === "sequential" ? [exp.entries[exp.index]] : exp.entries;
-  if (targets.some((entry) => !entry || entry.session.phase !== "ready" || !entry.file)) return;
-  const files = filesForHandoff(exp);
+  if (targets.some((entry) => !entry || entry.session.phase !== "ready" || !exportEntryPlainReady(entry))) {
+    return;
+  }
+  const files = await filesForHandoff(exp);
   if (!files.length) {
     toast("没能准备分享文件，加密副本仍保留");
     return;
@@ -1563,7 +1627,8 @@ async function handoffPlainExport(gen) {
       await navigator.share(shareFilesPayload(files));
       outcome = "share-resolved";
     } else {
-      triggerPlainDownload(exp, files[0]);
+      const first = targets[0];
+      triggerPlainDownload(exp, files[0], first?.exportName || files[0].name);
       outcome = "download-triggered";
     }
   } catch (err) {
@@ -1606,6 +1671,17 @@ async function removePresentedExport(gen) {
       state.exportBatch = null;
       state.exportGen += 1;
       return;
+    }
+  }
+  for (const entry of targets) {
+    entry.file = null;
+    entry.plainReady = false;
+    entry.exportName = null;
+    entry.exportMime = null;
+    const tempId = entry.tempPlainId;
+    if (tempId) {
+      entry.tempPlainId = null;
+      deleteExportPlain(tempId).catch(() => {});
     }
   }
   if (!exportFlowFinished(exp.mode, exp.index, exp.entries.length)) {

@@ -7,6 +7,7 @@ import {
   createVaultRecord,
   decryptChunked,
   decryptPvidBlob,
+  decryptPvidToWritable,
   encryptBlobChunked,
   encryptChunked,
   importDEK,
@@ -118,6 +119,102 @@ describe("解密导出字节", () => {
     const replay = replayExport("synthetic-id", ["accept-warning", "decrypt-fail"]);
     assert.equal(replay.deleteCalls, 0);
     assert.equal(replay.session.deleted, false);
+  });
+});
+
+describe("大文件导出流式解密", () => {
+  it("decryptPvidToWritable 明文与原字节一致，且峰值只保留一块", async () => {
+    const chunkSize = 4096;
+    const plain = randomBytes(chunkSize * 5 + 123);
+    const { dek, pvidBlob } = await encryptSynthetic(plain, chunkSize);
+    const out = [];
+    let retained = 0;
+    let peak = 0;
+    await decryptPvidToWritable(dek, pvidBlob, {
+      write: async (chunk) => {
+        retained += chunk.byteLength;
+        peak = Math.max(peak, retained);
+        out.push(chunk.slice());
+        retained -= chunk.byteLength;
+      },
+    });
+    const exported = new Uint8Array(out.reduce((n, c) => n + c.length, 0));
+    let offset = 0;
+    for (const part of out) {
+      exported.set(part, offset);
+      offset += part.length;
+    }
+    assert.equal(bytesEqual(exported, plain), true);
+    assert.ok(peak <= chunkSize, `peak=${peak} chunkSize=${chunkSize}`);
+  });
+
+  it("旧的整包 decryptPvidBlob 峰值会涨到接近全文（对照）", async () => {
+    const chunkSize = 2048;
+    const plain = randomBytes(chunkSize * 6);
+    const { dek, pvidBlob } = await encryptSynthetic(plain, chunkSize);
+    const parts = [];
+    let peak = 0;
+    const writable = {
+      write: async (chunk) => {
+        parts.push(chunk.slice());
+        peak = Math.max(
+          peak,
+          parts.reduce((sum, part) => sum + part.byteLength, 0)
+        );
+      },
+    };
+    await decryptPvidToWritable(dek, pvidBlob, writable);
+    assert.equal(peak, plain.length);
+    const viaBlob = await decryptPvidBlob(dek, pvidBlob, { mime: "video/mp4" });
+    assert.equal(bytesEqual(new Uint8Array(await viaBlob.arrayBuffer()), plain), true);
+  });
+
+  it("导出入口改为流式写入暂存，不再在 decryptExportEntry 里整包 decryptPvidBlob", () => {
+    const app = readRoot("js/app.js");
+    const cryptoSrc = readRoot("js/crypto.js");
+    const storageSrc = readRoot("js/storage.js");
+    assert.match(cryptoSrc, /export async function decryptPvidToWritable/);
+    assert.match(storageSrc, /export async function writeExportPlain/);
+    assert.match(storageSrc, /export async function readExportPlain/);
+    assert.match(storageSrc, /export async function deleteExportPlain/);
+    assert.match(storageSrc, /sanitizeExportFileName/);
+    assert.match(app, /decryptPvidToWritable/);
+    assert.match(app, /writeExportPlain/);
+    assert.match(app, /tempPlainId/);
+    assert.match(app, /materializeExportFile/);
+    const fn = app.slice(app.indexOf("async function decryptExportEntry"), app.indexOf("function showReadyToSaveSheet"));
+    assert.match(fn, /decryptPvidToWritable/);
+    assert.match(fn, /writeExportPlain/);
+    assert.match(fn, /fileName:\s*name/);
+    assert.match(fn, /plainReady\s*=\s*true/);
+    assert.equal(fn.includes("decryptPvidBlob"), false);
+    assert.equal(/await\s+readExportPlain/.test(fn), false);
+    assert.equal(/new\s+File\s*\(\s*\[/.test(fn), false);
+  });
+
+  it("弹出请点保存之前不 readExportPlain、不 new File 整段明文；点保存才 materialize", () => {
+    const app = readRoot("js/app.js");
+    const decryptFn = app.slice(
+      app.indexOf("async function decryptExportEntry"),
+      app.indexOf("function showReadyToSaveSheet")
+    );
+    const handoffFn = app.slice(
+      app.indexOf("async function handoffPlainExport"),
+      app.indexOf("async function removePresentedExport")
+    );
+    const materializeFn = app.slice(
+      app.indexOf("async function materializeExportFile"),
+      app.indexOf("function releasePlainFile")
+    );
+    assert.match(decryptFn, /entry\.plainReady\s*=\s*true/);
+    assert.equal(/await\s+readExportPlain/.test(decryptFn), false);
+    assert.equal(/new\s+File\s*\(\s*\[/.test(decryptFn), false);
+    assert.match(app, /exportEntryPlainReady/);
+    assert.match(handoffFn, /filesForHandoff/);
+    assert.match(materializeFn, /readExportPlain/);
+    assert.match(materializeFn, /staged instanceof File/);
+    assert.match(materializeFn, /勿再 new File/);
+    assert.match(app, /link\.download\s*=\s*downloadName/);
   });
 });
 
