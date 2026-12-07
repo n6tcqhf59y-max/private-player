@@ -433,6 +433,7 @@ describe("大文件导出流式解密", () => {
     assert.equal(keepFn.includes("EXPORT_LARGE_DOWNLOAD_NOTE"), false);
     assert.match(keepFn, /showLargeSavePreparingSheet/);
     assert.match(prepareFn, /persist:\s*true/);
+    assert.match(prepareFn, /知道了/);
     assert.match(prepareFn, /EXPORT_LARGE_SAVE_PREPARING_STATUS/);
     assert.match(prepareFn, /largeSavePreparingLines/);
     assert.match(prepareFn, /正在准备保存/);

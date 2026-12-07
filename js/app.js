@@ -1699,7 +1699,7 @@ function showLargeSavePreparingSheet() {
     body: wrap,
     persist: true,
     onDismiss: null,
-    actions: [],
+    actions: [{ label: "知道了", className: "btn-ghost", onClick: () => {} }],
   });
 }
 
