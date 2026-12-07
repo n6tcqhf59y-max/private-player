@@ -74,3 +74,56 @@ export function playbackByteWindow(total, rangeHeader, maxBytes = PLAY_RANGE_MAX
   if (end - start + 1 > cap) end = start + cap - 1;
   return { start, end };
 }
+
+/**
+ * 导出流：解析 Range，不设播放那种窗口上限。
+ * end 含尾；未带 Range 时返回整段。
+ */
+export function exportByteRange(total, rangeHeader) {
+  const size = Number(total);
+  if (!Number.isFinite(size) || size < 0) return { unsatisfiable: true };
+  if (size === 0) return { start: 0, end: -1, empty: true };
+  const header = rangeHeader == null ? "" : String(rangeHeader).trim();
+  if (!header) return { start: 0, end: size - 1 };
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header);
+  if (!match || (match[1] === "" && match[2] === "")) return { unsatisfiable: true };
+  let start = 0;
+  let end = size - 1;
+  if (match[1] === "") {
+    const suffix = Number(match[2]);
+    if (!Number.isFinite(suffix) || suffix <= 0) return { unsatisfiable: true };
+    start = Math.max(0, size - suffix);
+  } else {
+    start = Number(match[1]);
+    end = match[2] === "" ? size - 1 : Number(match[2]);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return { unsatisfiable: true };
+  }
+  if (start < 0 || start >= size || end < start) return { unsatisfiable: true };
+  end = Math.min(end, size - 1);
+  return { start, end };
+}
+
+/** 把 [0, total) 切成 windowBytes 大小的半开区间列表。 */
+export function exportWindows(total, windowBytes) {
+  const size = Number(total);
+  const win = Number(windowBytes);
+  if (!Number.isFinite(size) || size < 0 || !Number.isFinite(win) || win < 1) return [];
+  if (size === 0) return [];
+  const out = [];
+  for (let start = 0; start < size; start += win) {
+    out.push({ start, endExclusive: Math.min(size, start + win) });
+  }
+  return out;
+}
+
+/** 从 offset 起取下一个窗口，不超过 endExclusive。 */
+export function nextExportWindow(offset, endExclusive, windowBytes) {
+  const from = Number(offset);
+  const to = Number(endExclusive);
+  const win = Number(windowBytes);
+  if (!Number.isFinite(from) || !Number.isFinite(to) || !Number.isFinite(win) || win < 1) {
+    return null;
+  }
+  if (to <= from) return null;
+  return { start: from, endExclusive: Math.min(to, from + win) };
+}

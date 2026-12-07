@@ -62,7 +62,8 @@ describe("长视频按段解密", () => {
     const span = await decryptPvidRange(dek, across, 50, 120);
     assert.deepEqual(span.bytes, plain.subarray(50, 120));
     assert.deepEqual(chunksForPlainRange(plain.length, chunkSize, 50, 120), [1, 2, 3]);
-    assert.equal(across.reads.filter(([start]) => start !== 0).length, 3);
+    // 连续窗口一次读取后再按块解密，不再每块单独 slice。
+    assert.equal(across.reads.filter(([start]) => start !== 0).length, 1);
     assert.deepEqual(chunksForPlainRange(1_000_000_000, 1024 * 1024, 50_000_000, 50_000_100), [
       Math.floor(50_000_000 / (1024 * 1024)),
     ]);

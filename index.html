@@ -225,6 +225,30 @@
               Store 原生应用，无法做到系统级禁止截屏。
             </p>
           </div>
+          <details class="group advanced-group">
+            <summary><h3>高级 · 大文件自检</h3></summary>
+            <div class="row">
+              <span class="label">缓存版本</span>
+              <span class="value" id="diag-cache-version">检测中…</span>
+            </div>
+            <div class="row">
+              <label class="label" for="diag-synth-size">生成合成文件</label>
+              <select id="diag-synth-size">
+                <option value="1">1 GB</option>
+                <option value="6">6 GB</option>
+                <option value="7">7 GB</option>
+              </select>
+            </div>
+            <button class="row" type="button" id="btn-diag-synth">
+              <span class="label">写入合成测试视频</span>
+              <span class="value">仅随机模式字节</span>
+            </button>
+            <button class="row" type="button" id="btn-diag-orphans">
+              <span class="label">清理孤儿文件</span>
+              <span class="value">需确认</span>
+            </button>
+            <p class="row-note">合成文件不读取你的真实视频。生成后可像普通视频一样删除。清理孤儿只会列出不在目录中的残留，需你确认后才删。</p>
+          </details>
           <div class="group">
             <h3>关于</h3>
             <div class="row">
