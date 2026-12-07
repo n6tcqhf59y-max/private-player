@@ -1,6 +1,6 @@
 /* 只缓存程序文件，绝不缓存用户文件。 */
 
-const CACHE = "gitbb-v17";
+const CACHE = "gitbb-v18";
 const ASSETS = [
   "./",
   "./index.html",
@@ -272,6 +272,24 @@ async function handleExportDownload(event, url) {
   };
   if (event.request.method === "HEAD") {
     return new Response(null, { status: 200, headers });
+  }
+  // 响应即将发出：通知页面把持续说明改成「可以去选保存位置」。
+  // 这是页面能拿到的最早可靠信号；系统窗口是否立刻弹出仍由浏览器决定。
+  try {
+    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    for (const client of all) {
+      try {
+        client.postMessage({
+          type: "gitbb-export-download-started",
+          tempId,
+          token,
+        });
+      } catch {
+        /* 单个页面通知失败不影响下载 */
+      }
+    }
+  } catch {
+    /* 通知失败不阻断流式输出 */
   }
   // 用 File/Blob 本体或 stream，避免把整段读进 SW 内存。
   const body = typeof file.stream === "function" ? file.stream() : file;

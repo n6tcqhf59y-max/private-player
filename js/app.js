@@ -85,10 +85,12 @@ import {
   plainUrlRevokeDelayMs,
   shouldSuppressAutoLock,
   EXPORT_APPLE_LIMIT_NOTE,
-  EXPORT_LARGE_DOWNLOAD_NOTE,
   EXPORT_LARGE_KEEP_NOTE,
+  EXPORT_LARGE_SAVE_PREPARING_STATUS,
+  EXPORT_LARGE_SAVE_READY_NOTE,
   EXPORT_SHARE_MAX_BYTES,
   EXPORT_STREAM_TEMP_KEEP_MS,
+  largeSavePreparingLines,
   shouldShareExportFiles,
   shouldDeleteEncryptedCopyAfterHandoff,
   exportSavePanelNote,
@@ -150,6 +152,7 @@ const state = {
   exportShareActive: false,
   exportGen: 0,
   sheetDismiss: null,
+  sheetPersist: false,
   selecting: false,
   selected: new Set(),
   exportBatch: null,
@@ -174,7 +177,13 @@ function endBusy() {
 }
 
 function canAutoLock() {
-  if (shouldSuppressAutoLock({ exportShareActive: state.exportShareActive, busy: state.busy })) {
+  if (
+    shouldSuppressAutoLock({
+      exportShareActive: state.exportShareActive,
+      exportDownloadActive: Boolean(state.exportDownloadSession),
+      busy: state.busy,
+    })
+  ) {
     return false;
   }
   return state.unlocked;
@@ -220,13 +229,15 @@ function clearToast() {
 
 function closeOverlay() {
   state.sheetDismiss = null;
+  state.sheetPersist = false;
   $("overlay").hidden = true;
   $("sheet").replaceChildren();
 }
 
-function openSheet({ title, body, actions, center = true, onDismiss = null }) {
+function openSheet({ title, body, actions, center = true, onDismiss = null, persist = false }) {
   clearToast();
-  state.sheetDismiss = onDismiss;
+  state.sheetPersist = Boolean(persist);
+  state.sheetDismiss = persist ? null : onDismiss;
   const overlay = $("overlay");
   const sheet = $("sheet");
   sheet.replaceChildren();
@@ -1609,6 +1620,8 @@ function triggerExportStreamDownload(entry) {
     token,
     fileName: entry.exportName,
     mime: entry.exportMime || "application/octet-stream",
+    size: Number(entry.item?.size) || 0,
+    readyShown: false,
   };
   const url = new URL(exportDownloadPath(entry.tempPlainId, token), location.href);
   // 同源 URL + SW 流式输出；页面不把整份明文放进堆。
@@ -1665,10 +1678,61 @@ async function filesForHandoff(exp) {
   return files;
 }
 
+function appendExportSaveLines(wrap, lines) {
+  for (const line of lines) {
+    const p = document.createElement("p");
+    p.textContent = line;
+    wrap.append(p);
+  }
+}
+
+function showLargeSavePreparingSheet() {
+  const sess = state.exportDownloadSession;
+  const wrap = document.createElement("div");
+  appendExportSaveLines(wrap, largeSavePreparingLines(sess?.size));
+  const status = document.createElement("p");
+  status.className = "export-save-status";
+  status.textContent = EXPORT_LARGE_SAVE_PREPARING_STATUS;
+  wrap.append(status);
+  openSheet({
+    title: "正在准备保存",
+    body: wrap,
+    persist: true,
+    onDismiss: null,
+    actions: [{ label: "知道了", className: "btn-ghost", onClick: () => {} }],
+  });
+}
+
+function showLargeSaveReadySheet() {
+  const sess = state.exportDownloadSession;
+  const wrap = document.createElement("div");
+  appendExportSaveLines(wrap, largeSavePreparingLines(sess?.size));
+  const status = document.createElement("p");
+  status.className = "export-save-status";
+  status.textContent = EXPORT_LARGE_SAVE_READY_NOTE;
+  wrap.append(status);
+  openSheet({
+    title: "可以去选保存位置",
+    body: wrap,
+    persist: false,
+    onDismiss: null,
+    actions: [{ label: "确定", className: "btn-primary", onClick: () => {} }],
+  });
+}
+
+function onExportDownloadStarted(event) {
+  const data = event.data;
+  if (!data || data.type !== "gitbb-export-download-started") return;
+  const sess = state.exportDownloadSession;
+  if (!sess || sess.token !== data.token || sess.tempId !== data.tempId) return;
+  if (sess.readyShown) return;
+  sess.readyShown = true;
+  showLargeSaveReadySheet();
+}
+
 function finishLargeDownloadKeepCopy(gen) {
   const exp = state.plainExport;
   if (!exp || exp.gen !== gen) return;
-  toast(EXPORT_LARGE_DOWNLOAD_NOTE);
   state.exportGen += 1;
   state.plainExport = null;
   state.exportShareActive = false;
@@ -1701,8 +1765,8 @@ function finishLargeDownloadKeepCopy(gen) {
       state.exportDownloadSession = null;
     }
   }, EXPORT_STREAM_TEMP_KEEP_MS);
-  closeOverlay();
   hideProgress();
+  showLargeSavePreparingSheet();
 }
 
 async function handoffPlainExport(gen) {
@@ -2914,10 +2978,12 @@ function bindEvents() {
     navigator.serviceWorker.addEventListener("message", (event) => {
       onPlayRangeMessage(event);
       onExportDownloadMessage(event);
+      onExportDownloadStarted(event);
     });
   }
   $("overlay").addEventListener("click", (ev) => {
     if (ev.target !== $("overlay")) return;
+    if (state.sheetPersist) return;
     const dismiss = state.sheetDismiss;
     closeOverlay();
     dismiss?.();

@@ -38,7 +38,13 @@ import {
   EXPORT_SHARE_MAX_BYTES,
   EXPORT_LARGE_DOWNLOAD_NOTE,
   EXPORT_LARGE_KEEP_NOTE,
+  EXPORT_LARGE_SAVE_PREPARING_STATUS,
+  EXPORT_LARGE_SAVE_READY_NOTE,
+  EXPORT_LARGE_SAVE_WAIT_BYTES_PER_MIN,
   EXPORT_STREAM_TEMP_KEEP_MS,
+  estimateLargeSaveWaitMinutes,
+  largeSavePreparingLines,
+  largeSaveWaitText,
   shouldShareExportFiles,
   shouldDeleteEncryptedCopyAfterHandoff,
   exportSavePanelNote,
@@ -271,7 +277,7 @@ describe("大文件导出流式解密", () => {
     assert.match(sw, /file\.stream|file\.stream\s*===|typeof file\.stream/);
     assert.match(sw, /Content-Disposition/);
     assert.match(sw, /gitbb-export-download/);
-    assert.match(sw, /gitbb-v17/);
+    assert.match(sw, /gitbb-v18/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     assert.ok(EXPORT_STREAM_TEMP_KEEP_MS >= 60 * 1000);
     assert.equal(EXPORT_LARGE_DOWNLOAD_NOTE.includes("下载"), true);
@@ -337,7 +343,8 @@ describe("大文件导出流式解密", () => {
     assert.match(handoffFn, /shouldDeleteEncryptedCopyAfterHandoff/);
     assert.match(handoffFn, /largeDownload/);
     assert.match(handoffFn, /finishLargeDownloadKeepCopy/);
-    assert.match(keepFn, /EXPORT_LARGE_DOWNLOAD_NOTE/);
+    assert.match(keepFn, /showLargeSavePreparingSheet/);
+    assert.equal(keepFn.includes("toast("), false);
     assert.match(keepFn, /EXPORT_STREAM_TEMP_KEEP_MS|deleteExportPlain/);
     assert.equal(keepFn.includes("removePresentedExport"), false);
     assert.equal(keepFn.includes("performDelete"), false);
@@ -381,6 +388,69 @@ describe("大文件导出流式解密", () => {
     assert.equal(sheetFn.includes("${PLAIN_EXPORT_WARNING}${EXPORT_REMOVE_NOTE}"), false);
     assert.equal((app.match(/exportSavePanelNote\(/g) || []).length, 3);
   });
+
+  it("大文件点保存后用持续说明，不用短时右下角 toast", () => {
+    const oneGb = 1024 * 1024 * 1024;
+    assert.equal(estimateLargeSaveWaitMinutes(0), 0);
+    assert.equal(largeSaveWaitText(0), "大约需要几分钟");
+    assert.equal(estimateLargeSaveWaitMinutes(40 * 1024 * 1024), 1);
+    assert.equal(EXPORT_LARGE_SAVE_WAIT_BYTES_PER_MIN, 256 * 1024 * 1024);
+    assert.equal(estimateLargeSaveWaitMinutes(oneGb), 4);
+    assert.equal(largeSaveWaitText(oneGb), "大约需要 4 分钟");
+    assert.equal(/秒/.test(largeSaveWaitText(oneGb)), false);
+    const lines = largeSavePreparingLines(oneGb);
+    assert.ok(lines.includes("正在准备保存。"));
+    assert.ok(lines.some((line) => line.includes("大约需要 4 分钟")));
+    assert.ok(lines.includes("请不要锁屏或关掉应用。"));
+    assert.ok(lines.includes("系统窗口弹出后再选存放位置。"));
+    assert.ok(lines.includes("软件里的原文件仍会保留。"));
+    assert.equal(EXPORT_LARGE_SAVE_PREPARING_STATUS, "仍在准备");
+    assert.match(EXPORT_LARGE_SAVE_READY_NOTE, /可以去选保存位置/);
+
+    const app = readRoot("js/app.js");
+    const sw = readRoot("sw.js");
+    const keepFn = app.slice(
+      app.indexOf("function finishLargeDownloadKeepCopy"),
+      app.indexOf("async function handoffPlainExport")
+    );
+    const prepareFn = app.slice(
+      app.indexOf("function showLargeSavePreparingSheet"),
+      app.indexOf("function showLargeSaveReadySheet")
+    );
+    const readyFn = app.slice(
+      app.indexOf("function showLargeSaveReadySheet"),
+      app.indexOf("function onExportDownloadStarted")
+    );
+    const startedFn = app.slice(
+      app.indexOf("function onExportDownloadStarted"),
+      app.indexOf("function finishLargeDownloadKeepCopy")
+    );
+    const exportFn = sw.slice(
+      sw.indexOf("async function handleExportDownload"),
+      sw.indexOf('self.addEventListener("fetch"')
+    );
+    assert.equal(keepFn.includes("toast("), false);
+    assert.equal(keepFn.includes("EXPORT_LARGE_DOWNLOAD_NOTE"), false);
+    assert.match(keepFn, /showLargeSavePreparingSheet/);
+    assert.match(prepareFn, /persist:\s*true/);
+    assert.match(prepareFn, /知道了/);
+    assert.match(prepareFn, /EXPORT_LARGE_SAVE_PREPARING_STATUS/);
+    assert.match(prepareFn, /largeSavePreparingLines/);
+    assert.match(prepareFn, /正在准备保存/);
+    assert.match(readyFn, /EXPORT_LARGE_SAVE_READY_NOTE/);
+    assert.match(readyFn, /可以去选保存位置/);
+    assert.match(startedFn, /gitbb-export-download-started/);
+    assert.match(startedFn, /showLargeSaveReadySheet/);
+    assert.match(exportFn, /gitbb-export-download-started/);
+    assert.match(app, /onExportDownloadStarted\(event\)/);
+    assert.match(app, /exportDownloadActive:\s*Boolean\(state\.exportDownloadSession\)/);
+    assert.equal(shouldSuppressAutoLock({ exportDownloadActive: true, busy: 0 }), true);
+    assert.equal(
+      shouldSuppressAutoLock({ exportShareActive: false, exportDownloadActive: false, busy: 0 }),
+      false
+    );
+  });
+
 });
 
 describe("导出流程", () => {
@@ -474,6 +544,7 @@ describe("分享期间的锁定与 Blob URL", () => {
     assert.equal(shouldSuppressAutoLock({ exportShareActive: true, busy: 0 }), true);
     assert.equal(shouldSuppressAutoLock({ exportShareActive: false, busy: 2 }), true);
     assert.equal(shouldSuppressAutoLock({ exportShareActive: false, busy: 0 }), false);
+    assert.equal(shouldSuppressAutoLock({ exportDownloadActive: true, busy: 0 }), true);
     const before = replayExport("vid-7", ["accept-warning", "decrypt-ok", "lock"]);
     assert.equal(before.deleteCalls, 0);
     assert.equal(before.session.cancelReason, "lock");
@@ -571,7 +642,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v17/);
+    assert.match(sw, /gitbb-v18/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);

@@ -67,6 +67,36 @@ export const EXPORT_STREAM_TEMP_KEEP_MS = 30 * 60 * 1000;
 export const EXPORT_LARGE_DOWNLOAD_NOTE =
   "文件较大，已开始本机下载。请等待系统下载完成；软件里的原文件仍会保留。";
 
+/** 估算等到系统保存窗口的保守速度，只用于整分钟提示，不是实测。 */
+export const EXPORT_LARGE_SAVE_WAIT_BYTES_PER_MIN = 256 * 1024 * 1024;
+
+export const EXPORT_LARGE_SAVE_PREPARING_STATUS = "仍在准备";
+
+export const EXPORT_LARGE_SAVE_READY_NOTE =
+  "系统保存窗口应该已经出现，可以去选保存位置。软件里的原文件仍会保留。";
+
+export function estimateLargeSaveWaitMinutes(size) {
+  const bytes = Number(size) || 0;
+  if (!(bytes > 0)) return 0;
+  return Math.max(1, Math.round(bytes / EXPORT_LARGE_SAVE_WAIT_BYTES_PER_MIN));
+}
+
+export function largeSaveWaitText(size) {
+  const minutes = estimateLargeSaveWaitMinutes(size);
+  if (!minutes) return "大约需要几分钟";
+  return `大约需要 ${minutes} 分钟`;
+}
+
+export function largeSavePreparingLines(size) {
+  return [
+    "正在准备保存。",
+    `大文件${largeSaveWaitText(size)}。`,
+    "请不要锁屏或关掉应用。",
+    "系统窗口弹出后再选存放位置。",
+    "软件里的原文件仍会保留。",
+  ];
+}
+
 /** 点「保存到系统」之前的说明：将改为下载，库里原文件仍会保留。不要写成已经下载完。 */
 export const EXPORT_LARGE_KEEP_NOTE =
   "文件较大，点保存后将开始本机下载（不经过系统分享）。请等待下载完成；软件里的原文件仍会保留。";
@@ -275,6 +305,7 @@ export function replayExport(videoId, steps) {
 export function shouldSuppressAutoLock(flags) {
   if (!flags) return false;
   if (flags.exportShareActive) return true;
+  if (flags.exportDownloadActive) return true;
   return Number(flags.busy) > 0;
 }
 
