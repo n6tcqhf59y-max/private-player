@@ -37,8 +37,10 @@ import {
   uniqueExportIds,
   EXPORT_SHARE_MAX_BYTES,
   EXPORT_LARGE_DOWNLOAD_NOTE,
+  EXPORT_LARGE_KEEP_NOTE,
   shouldShareExportFiles,
   shouldDeleteEncryptedCopyAfterHandoff,
+  exportSavePanelNote,
 } from "../js/export.js";
 
 const root = new URL("..", import.meta.url);
@@ -303,6 +305,44 @@ describe("大文件导出流式解密", () => {
     assert.equal(keepFn.includes("removePresentedExport"), false);
     assert.equal(keepFn.includes("performDelete"), false);
     assert.equal(/applyExportAction\([^)]*download-triggered/.test(keepFn), false);
+  });
+
+  it("大文件请点保存面板不用移除说明，小文件仍用原 EXPORT_REMOVE_NOTE", () => {
+    const small = { name: "a.mp4", size: 1024 };
+    const large = { name: "b.mp4", size: EXPORT_SHARE_MAX_BYTES + 1 };
+    assert.equal(exportSavePanelNote(small), EXPORT_REMOVE_NOTE);
+    assert.equal(exportSavePanelNote([small]), EXPORT_REMOVE_NOTE);
+    assert.equal(exportSavePanelNote(large), EXPORT_LARGE_KEEP_NOTE);
+    assert.equal(exportSavePanelNote([large]), EXPORT_LARGE_KEEP_NOTE);
+    const mixed = exportSavePanelNote([small, large]);
+    assert.ok(mixed.includes(EXPORT_LARGE_KEEP_NOTE));
+    assert.ok(mixed.includes(EXPORT_REMOVE_NOTE));
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /将改为/);
+    assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /已改为/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /仍会保留/);
+    assert.match(EXPORT_REMOVE_NOTE, /会立刻从 gitbb 里移除/);
+    assert.notEqual(EXPORT_LARGE_KEEP_NOTE, EXPORT_LARGE_DOWNLOAD_NOTE);
+
+    const app = readRoot("js/app.js");
+    const warningFn = app.slice(
+      app.indexOf("function plainExportWarningBody"),
+      app.indexOf("function updateSelectBar")
+    );
+    const deleteFn = app.slice(
+      app.indexOf("function confirmDelete"),
+      app.indexOf("async function performDelete")
+    );
+    const sheetFn = app.slice(
+      app.indexOf("function showReadyToSaveSheet"),
+      app.indexOf("function triggerPlainDownload")
+    );
+    assert.match(warningFn, /exportSavePanelNote\(list\)/);
+    assert.match(deleteFn, /exportSavePanelNote\(item\)/);
+    assert.match(sheetFn, /exportSavePanelNote\(noteItems\)/);
+    assert.equal(warningFn.includes("remove.textContent = EXPORT_REMOVE_NOTE"), false);
+    assert.equal(deleteFn.includes("${PLAIN_EXPORT_WARNING}${EXPORT_REMOVE_NOTE}"), false);
+    assert.equal(sheetFn.includes("${PLAIN_EXPORT_WARNING}${EXPORT_REMOVE_NOTE}"), false);
+    assert.equal((app.match(/exportSavePanelNote\(/g) || []).length, 3);
   });
 });
 

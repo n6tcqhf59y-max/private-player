@@ -89,6 +89,7 @@ import {
   EXPORT_SHARE_MAX_BYTES,
   shouldShareExportFiles,
   shouldDeleteEncryptedCopyAfterHandoff,
+  exportSavePanelNote,
   EXPORT_DONE_LABEL,
   chooseExportBundle,
   exportFlowFinished,
@@ -1223,7 +1224,7 @@ function plainExportWarningBody(items) {
   warn.textContent = PLAIN_EXPORT_WARNING;
   const remove = document.createElement("p");
   remove.className = "alert alert-danger";
-  remove.textContent = EXPORT_REMOVE_NOTE;
+  remove.textContent = exportSavePanelNote(list);
   wrap.append(lead, warn, remove);
   const large = list.filter((item) => item.size > LARGE_FILE_BYTES);
   if (large.length) {
@@ -1290,7 +1291,7 @@ function confirmDelete(item) {
   lead.textContent = `将从本机删除「${name}」。删除后无法恢复，除非你有备份。`;
   const warn = document.createElement("p");
   warn.className = "alert alert-danger";
-  warn.textContent = `${PLAIN_EXPORT_WARNING}${EXPORT_REMOVE_NOTE}`;
+  warn.textContent = `${PLAIN_EXPORT_WARNING}${exportSavePanelNote(item)}`;
   wrap.append(lead, warn);
   openSheet({
     title: "删除这部视频？",
@@ -1537,8 +1538,13 @@ function showReadyToSaveSheet(gen) {
   }
   const wrap = document.createElement("div");
   const lead = document.createElement("p");
+  const noteItems = sequential ? [current?.item] : exp.entries.map((entry) => entry.item);
+  const panelNote = exportSavePanelNote(noteItems);
+  const allLarge = noteItems.every((item) => (Number(item?.size) || 0) > EXPORT_SHARE_MAX_BYTES);
   if (sequential) {
-    lead.textContent = `${EXPORT_APPLE_LIMIT_NOTE}第 ${exp.index + 1} / ${exp.entries.length}：「${exportEntryDisplayName(current)}」已解密。请点「保存到系统…」。面板打开后只移除这一个。`;
+    lead.textContent = allLarge
+      ? `${EXPORT_APPLE_LIMIT_NOTE}第 ${exp.index + 1} / ${exp.entries.length}：「${exportEntryDisplayName(current)}」已解密。请点「保存到系统…」。`
+      : `${EXPORT_APPLE_LIMIT_NOTE}第 ${exp.index + 1} / ${exp.entries.length}：「${exportEntryDisplayName(current)}」已解密。请点「保存到系统…」。面板打开后只移除这一个。`;
   } else if (exp.entries.length === 1) {
     lead.textContent = `「${exportEntryDisplayName(exp.entries[0])}」已在本机解密。请点一次「保存到系统…」。这是原视频。网页应用不能直接写回相册。`;
   } else {
@@ -1546,7 +1552,7 @@ function showReadyToSaveSheet(gen) {
   }
   const warn = document.createElement("p");
   warn.className = "alert alert-danger";
-  warn.textContent = `${PLAIN_EXPORT_WARNING}${EXPORT_REMOVE_NOTE}`;
+  warn.textContent = `${PLAIN_EXPORT_WARNING}${panelNote}`;
   wrap.append(lead, warn);
   openSheet({
     title: "请点保存",

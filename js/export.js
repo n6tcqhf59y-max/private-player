@@ -58,6 +58,23 @@ export const EXPORT_SHARE_MAX_BYTES = 32 * 1024 * 1024;
 export const EXPORT_LARGE_DOWNLOAD_NOTE =
   "文件较大，已改为本机下载。请在系统提示里保存。软件里的原文件仍会保留。";
 
+/** 点「保存到系统」之前的说明：将改为下载，库里原文件仍会保留。不要写成已经下载完。 */
+export const EXPORT_LARGE_KEEP_NOTE =
+  "文件较大，将改为本机下载。请在系统提示里保存。软件里的原文件仍会保留。";
+
+/**
+ * 「请点保存」及同类导出说明：大文件走本机下载并保留副本，小文件仍用移除说明。
+ * 混选时两句都给出，以免小文件仍走 Web Share 时丢掉原移除说明。
+ */
+export function exportSavePanelNote(items) {
+  const list = Array.isArray(items) ? items : items ? [items] : [];
+  const hasLarge = list.some((item) => (Number(item?.size) || 0) > EXPORT_SHARE_MAX_BYTES);
+  const hasSmall = list.some((item) => (Number(item?.size) || 0) <= EXPORT_SHARE_MAX_BYTES);
+  if (hasLarge && hasSmall) return `${EXPORT_LARGE_KEEP_NOTE}${EXPORT_REMOVE_NOTE}`;
+  if (hasLarge) return EXPORT_LARGE_KEEP_NOTE;
+  return EXPORT_REMOVE_NOTE;
+}
+
 /**
  * 大文件或非 File 对象时不要走 Web Share（会整包进堆）。
  * files[].size 只读元数据，不会读内容。
