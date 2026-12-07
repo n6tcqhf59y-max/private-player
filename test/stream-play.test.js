@@ -14,6 +14,7 @@ import {
 } from "../js/crypto.js";
 import {
   PLAY_RANGE_MAX,
+  PLAY_CONCURRENCY_MAX,
   chunksForPlainRange,
   playbackByteWindow,
   pvidChunkLayout,
@@ -88,6 +89,7 @@ describe("长视频按段解密", () => {
   });
 
   it("播放走分段地址，服务线程不缓存明文", () => {
+    assert.equal(PLAY_CONCURRENCY_MAX, 3);
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
     const html = readRoot("index.html");
@@ -98,6 +100,9 @@ describe("长视频按段解密", () => {
     assert.match(app, /play-media\/\$\{encodeURIComponent\(id\)\}/);
     assert.ok(play.indexOf("ensurePlayController") < play.indexOf("decryptPvidBlob"));
     assert.match(app, /decryptPvidRange/);
+    assert.match(app, /PLAY_CONCURRENCY_MAX/);
+    assert.match(app, /acquirePlayRangeSlot/);
+    assert.match(app, /releasePlayRangeSlot/);
     assert.match(app, /gitbb-play-range/);
     assert.match(app, /clearIdleTimer/);
     assert.match(html, /media-src 'self' blob:/);

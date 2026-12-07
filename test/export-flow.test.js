@@ -281,7 +281,7 @@ describe("大文件导出流式解密", () => {
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
     assert.match(sw, /Content-Disposition/);
-    assert.match(sw, /gitbb-v19/);
+    assert.match(sw, /gitbb-v20/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     assert.equal(MSG_EXPORT_OPEN, "gitbb-export-open");
     assert.equal(MSG_EXPORT_RANGE, "gitbb-export-range");
@@ -436,7 +436,7 @@ describe("大文件导出流式解密", () => {
 
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v19/);
+    assert.match(sw, /gitbb-v20/);
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
     assert.match(app, /startLargeExportStream/);
@@ -454,6 +454,66 @@ describe("大文件导出流式解密", () => {
     assert.equal(/readExportPlain/.test(startLarge), false);
     assert.equal(/createObjectURL/.test(startLarge), false);
     assert.equal(EXPORT_WINDOW_BYTES, 4 * 1024 * 1024);
+  });
+
+
+  it("start-timeout 保留会话供重新保存；混选大文件不走 writeExportPlain", () => {
+    const app = readRoot("js/app.js");
+    const startFn = app.slice(
+      app.indexOf("async function startLargeExportStream"),
+      app.indexOf("async function handoffPlainExport")
+    );
+    assert.match(startFn, /releaseExportStreamTransport/);
+    assert.equal(/endExportStreamSession\(\s*"start-timeout"/.test(startFn), false);
+    assert.match(app, /function releaseExportStreamTransport/);
+    assert.match(app, /async function continueLargeExportBatch/);
+
+    const startPlain = app.slice(
+      app.indexOf("function startPlainExport"),
+      app.indexOf("function probeShareFiles")
+    );
+    assert.match(startPlain, /resolved\.some\(isLargeExportItem\)/);
+    assert.match(startPlain, /pendingSmallIds/);
+    assert.match(startPlain, /beginLargeExportBatch/);
+
+    const decryptFn = app.slice(
+      app.indexOf("async function decryptExportEntry"),
+      app.indexOf("function showReadyToSaveSheet")
+    );
+    assert.match(decryptFn, /isLargeExportItem\(entry\.item\)/);
+    assert.match(decryptFn, /startLargeExportStream\(entry\.item\)/);
+    // 大文件分支必须在 writeExportPlain 之前拦截并 return。
+    const guardAt = decryptFn.indexOf("isLargeExportItem(entry.item)");
+    const writeAt = decryptFn.indexOf("writeExportPlain");
+    assert.ok(guardAt >= 0 && writeAt > guardAt);
+
+    const beginFn = app.slice(
+      app.indexOf("async function beginLargeExportBatch"),
+      app.indexOf("async function decryptExportBatch")
+    );
+    assert.match(beginFn, /batch\.index/);
+    assert.match(beginFn, /continueLargeExportBatch/);
+    assert.match(app, /wasTransferred/);
+  });
+
+  it("SW waitUntil 等待流结束，abort 发送 end cancelled", () => {
+    const sw = readRoot("sw.js");
+    assert.match(sw, /gitbb-v20/);
+    const exportFn = sw.slice(
+      sw.indexOf("async function handleExportDownload"),
+      sw.indexOf('self.addEventListener("message"')
+    );
+    assert.match(exportFn, /event\.waitUntil\(\s*donePromise\s*\)/);
+    assert.equal(/event\.waitUntil\(\s*\(\s*async\s*\(\)\s*=>\s*\{/.test(exportFn), false);
+    assert.match(exportFn, /resolveDone/);
+    const abortFn = sw.slice(
+      sw.indexOf('self.addEventListener("message"'),
+      sw.indexOf('self.addEventListener("fetch"')
+    );
+    assert.match(abortFn, /gitbb-export-abort/);
+    assert.match(abortFn, /outcome:\s*"cancelled"/);
+    assert.match(abortFn, /gitbb-export-end/);
+    assert.match(abortFn, /resolveDone/);
   });
 
   it("decryptPvidBlob 在读数据前拒绝过大文件", async () => {
@@ -659,7 +719,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v19/);
+    assert.match(sw, /gitbb-v20/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);
