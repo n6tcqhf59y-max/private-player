@@ -177,13 +177,44 @@ describe("大文件导出流式解密", () => {
     assert.match(storageSrc, /export async function writeExportPlain/);
     assert.match(storageSrc, /export async function readExportPlain/);
     assert.match(storageSrc, /export async function deleteExportPlain/);
+    assert.match(storageSrc, /sanitizeExportFileName/);
     assert.match(app, /decryptPvidToWritable/);
     assert.match(app, /writeExportPlain/);
     assert.match(app, /tempPlainId/);
+    assert.match(app, /materializeExportFile/);
     const fn = app.slice(app.indexOf("async function decryptExportEntry"), app.indexOf("function showReadyToSaveSheet"));
     assert.match(fn, /decryptPvidToWritable/);
     assert.match(fn, /writeExportPlain/);
+    assert.match(fn, /fileName:\s*name/);
+    assert.match(fn, /plainReady\s*=\s*true/);
     assert.equal(fn.includes("decryptPvidBlob"), false);
+    assert.equal(/await\s+readExportPlain/.test(fn), false);
+    assert.equal(/new\s+File\s*\(\s*\[/.test(fn), false);
+  });
+
+  it("弹出请点保存之前不 readExportPlain、不 new File 整段明文；点保存才 materialize", () => {
+    const app = readRoot("js/app.js");
+    const decryptFn = app.slice(
+      app.indexOf("async function decryptExportEntry"),
+      app.indexOf("function showReadyToSaveSheet")
+    );
+    const handoffFn = app.slice(
+      app.indexOf("async function handoffPlainExport"),
+      app.indexOf("async function removePresentedExport")
+    );
+    const materializeFn = app.slice(
+      app.indexOf("async function materializeExportFile"),
+      app.indexOf("function releasePlainFile")
+    );
+    assert.match(decryptFn, /entry\.plainReady\s*=\s*true/);
+    assert.equal(/await\s+readExportPlain/.test(decryptFn), false);
+    assert.equal(/new\s+File\s*\(\s*\[/.test(decryptFn), false);
+    assert.match(app, /exportEntryPlainReady/);
+    assert.match(handoffFn, /filesForHandoff/);
+    assert.match(materializeFn, /readExportPlain/);
+    assert.match(materializeFn, /staged instanceof File/);
+    assert.match(materializeFn, /勿再 new File/);
+    assert.match(app, /link\.download\s*=\s*downloadName/);
   });
 });
 

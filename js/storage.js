@@ -223,18 +223,66 @@ function exportPlainKey(tempId) {
   return `export-plain:${tempId}`;
 }
 
+/** 去掉路径分隔，避免写到 OPFS 子目录之外。 */
+export function sanitizeExportFileName(name) {
+  const raw = String(name || "export.bin").trim() || "export.bin";
+  return raw.replace(/[\\/\u0000-\u001f]/g, "_");
+}
+
+async function opfsExportDir(tempId, create = true) {
+  const root = await getDir("exports", create);
+  return root.getDirectoryHandle(tempId, { create });
+}
+
+async function opfsWriteExport(tempId, fileName, source) {
+  const dir = await opfsExportDir(tempId, true);
+  const fh = await dir.getFileHandle(fileName, { create: true });
+  const writable = await fh.createWritable();
+  try {
+    if (typeof source === "function") {
+      await source(writable);
+    } else {
+      await writable.write(source);
+    }
+  } finally {
+    await writable.close();
+  }
+}
+
+async function opfsReadExport(tempId, fileName) {
+  try {
+    const dir = await opfsExportDir(tempId, false);
+    const fh = await dir.getFileHandle(fileName, { create: false });
+    return fh.getFile();
+  } catch (err) {
+    if (err && (err.name === "NotFoundError" || err.name === "TypeError")) return null;
+    throw err;
+  }
+}
+
+async function opfsRemoveExport(tempId) {
+  try {
+    const root = await getDir("exports", false);
+    await root.removeEntry(tempId, { recursive: true });
+  } catch (err) {
+    if (err && (err.name === "NotFoundError" || err.name === "TypeError")) return;
+    throw err;
+  }
+}
+
 /**
- * 导出解密暂存：优先 OPFS，避免大文件明文整段进内存。
- * source 可为 Blob/File，或 async (writable) => {}。
+ * 导出解密暂存：优先 OPFS，按最终文件名写入，避免大文件明文整段进内存。
+ * options.fileName 为分享/下载用的最终名字。source 可为 Blob/File，或 async (writable) => {}。
  */
-export async function writeExportPlain(tempId, source) {
+export async function writeExportPlain(tempId, source, options = {}) {
+  const fileName = sanitizeExportFileName(options.fileName || `${tempId}.bin`);
   if (await hasOPFS()) {
     try {
-      await opfsWrite("exports", `${tempId}.bin`, source);
+      await opfsWriteExport(tempId, fileName, source);
       return "opfs";
     } catch {
       try {
-        await opfsRemove("exports", `${tempId}.bin`);
+        await opfsRemoveExport(tempId);
       } catch {
         /* 忽略不完整文件 */
       }
@@ -250,23 +298,38 @@ export async function writeExportPlain(tempId, source) {
       close: async () => {},
     };
     await source(collector);
-    await idbPutBlob(exportPlainKey(tempId), new Blob(parts, { type: "application/octet-stream" }));
+    await idbPutBlob(
+      exportPlainKey(tempId),
+      new Blob(parts, { type: options.mime || "application/octet-stream" })
+    );
     return "idb";
   }
   await idbPutBlob(exportPlainKey(tempId), source);
   return "idb";
 }
 
-export async function readExportPlain(tempId) {
+/**
+ * 读取导出暂存。OPFS 下返回 getFile() 的磁盘 File（已是最终文件名），不要再 new File 包一层。
+ */
+export async function readExportPlain(tempId, options = {}) {
+  const fileName = sanitizeExportFileName(options.fileName || `${tempId}.bin`);
   if (await hasOPFS()) {
-    const file = await opfsRead("exports", `${tempId}.bin`);
+    const file = await opfsReadExport(tempId, fileName);
     if (file) return file;
   }
   return (await idbGetBlob(exportPlainKey(tempId))) || null;
 }
 
 export async function deleteExportPlain(tempId) {
-  if (await hasOPFS()) await opfsRemove("exports", `${tempId}.bin`);
+  if (await hasOPFS()) {
+    await opfsRemoveExport(tempId);
+    // 兼容上一版用 exports/{tempId}.bin 的残留
+    try {
+      await opfsRemove("exports", `${tempId}.bin`);
+    } catch {
+      /* 忽略 */
+    }
+  }
   await idbDeleteBlob(exportPlainKey(tempId));
 }
 
