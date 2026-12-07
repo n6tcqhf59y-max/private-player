@@ -55,12 +55,21 @@ const PRESENTED = new Set(["share-resolved", "share-aborted", "download-triggere
 /** 超过此大小不用 Web Share，以免 iOS 把整段明文拷进内存杀页。 */
 export const EXPORT_SHARE_MAX_BYTES = 32 * 1024 * 1024;
 
+/** 大文件同源流式下载路径（由 Service Worker 从 OPFS 输出，页面不要 createObjectURL）。 */
+export function exportDownloadPath(tempId, token) {
+  const id = encodeURIComponent(String(tempId || ""));
+  const s = encodeURIComponent(String(token || ""));
+  return `./export-download/${id}?s=${s}`;
+}
+
+export const EXPORT_STREAM_TEMP_KEEP_MS = 30 * 60 * 1000;
+
 export const EXPORT_LARGE_DOWNLOAD_NOTE =
-  "文件较大，已改为本机下载。请在系统提示里保存。软件里的原文件仍会保留。";
+  "文件较大，已开始本机下载。请等待系统下载完成；软件里的原文件仍会保留。";
 
 /** 点「保存到系统」之前的说明：将改为下载，库里原文件仍会保留。不要写成已经下载完。 */
 export const EXPORT_LARGE_KEEP_NOTE =
-  "文件较大，将改为本机下载。请在系统提示里保存。软件里的原文件仍会保留。";
+  "文件较大，点保存后将开始本机下载（不经过系统分享）。请等待下载完成；软件里的原文件仍会保留。";
 
 /**
  * 「请点保存」及同类导出说明：大文件走本机下载并保留副本，小文件仍用移除说明。

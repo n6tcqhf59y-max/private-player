@@ -1,6 +1,6 @@
 /* 只缓存程序文件，绝不缓存用户文件。 */
 
-const CACHE = "gitbb-v16";
+const CACHE = "gitbb-v17";
 const ASSETS = [
   "./",
   "./index.html",
@@ -164,6 +164,85 @@ async function handlePlayRequest(event, url) {
   return new Response(event.request.method === "HEAD" ? null : bytes, { status: 206, headers });
 }
 
+function exportDownloadId(url) {
+  const marker = "/export-download/";
+  const at = url.pathname.indexOf(marker);
+  if (at < 0) return null;
+  const rest = url.pathname.slice(at + marker.length);
+  if (!rest || rest.includes("/")) return null;
+  try {
+    return decodeURIComponent(rest);
+  } catch {
+    return null;
+  }
+}
+
+function contentDispositionAttachment(fileName) {
+  const raw = String(fileName || "export.bin");
+  const fallback = raw.replace(/[^\x20-\x7E]+/g, "_").replace(/["\\]/g, "_") || "export.bin";
+  const starred = encodeURIComponent(raw).replace(/['()]/g, escape);
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${starred}`;
+}
+
+function sanitizeExportFileName(name) {
+  const raw = String(name || "export.bin").trim() || "export.bin";
+  return raw.replace(/[\\/\u0000-\u001f]/g, "_");
+}
+
+async function openExportPlainFile(tempId, fileName) {
+  const root = await navigator.storage.getDirectory();
+  const exportsDir = await root.getDirectoryHandle("exports", { create: false });
+  const dir = await exportsDir.getDirectoryHandle(tempId, { create: false });
+  const fh = await dir.getFileHandle(sanitizeExportFileName(fileName), { create: false });
+  return fh.getFile();
+}
+
+async function handleExportDownload(event, url) {
+  const tempId = exportDownloadId(url);
+  const token = url.searchParams.get("s") || "";
+  if (!tempId || !token) return new Response("找不到导出文件", { status: 404 });
+  let client = null;
+  if (event.clientId) client = await self.clients.get(event.clientId);
+  if (!client) {
+    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    client = all[0] || null;
+  }
+  if (!client) return new Response("页面不在", { status: 503 });
+  let reply;
+  try {
+    reply = await askPage(client, {
+      type: "gitbb-export-download",
+      tempId,
+      token,
+    });
+  } catch {
+    return new Response("无法核对下载", { status: 500 });
+  }
+  if (!reply || reply.error || !reply.ok) {
+    return new Response("下载已失效", { status: reply?.status === 403 ? 403 : 404 });
+  }
+  const fileName = reply.fileName || "export.bin";
+  let file;
+  try {
+    file = await openExportPlainFile(tempId, fileName);
+  } catch {
+    return new Response("加密暂存不在", { status: 404 });
+  }
+  if (!file) return new Response("加密暂存不在", { status: 404 });
+  const headers = {
+    "Content-Type": reply.mime || file.type || "application/octet-stream",
+    "Content-Length": String(file.size),
+    "Content-Disposition": contentDispositionAttachment(fileName),
+    "Cache-Control": "no-store",
+  };
+  if (event.request.method === "HEAD") {
+    return new Response(null, { status: 200, headers });
+  }
+  // 用 File/Blob 本体或 stream，避免把整段读进 SW 内存。
+  const body = typeof file.stream === "function" ? file.stream() : file;
+  return new Response(body, { status: 200, headers });
+}
+
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
@@ -171,6 +250,11 @@ self.addEventListener("fetch", (event) => {
   if (playMediaId(url)) {
     if (request.method !== "GET" && request.method !== "HEAD") return;
     event.respondWith(handlePlayRequest(event, url));
+    return;
+  }
+  if (exportDownloadId(url)) {
+    if (request.method !== "GET" && request.method !== "HEAD") return;
+    event.respondWith(handleExportDownload(event, url));
     return;
   }
   if (request.method !== "GET") return;
