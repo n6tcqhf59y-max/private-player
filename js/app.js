@@ -1297,7 +1297,7 @@ function plainExportWarningBody(items) {
   if (allLargeExportItems(list)) {
     const big = document.createElement("p");
     big.textContent =
-      "将直接保存，不会先在手机上生成一份明文副本。下载完成后会从 gitbb 移除这条加密视频；未完成则不会移除。请保持屏幕常亮并留在本应用。";
+      "将直接保存，不会先在手机上生成一份明文副本。下载完成并回到本应用后，点「确定」才会从 gitbb 移除这条加密视频；取消、失败或未点确定都不会移除。请保持屏幕常亮并留在本应用。";
     wrap.append(big);
     const needSpace = list.some((item) => (Number(item.size) || 0) >= 1024 * 1024 * 1024);
     if (needSpace) {
@@ -1869,6 +1869,10 @@ function renderExportStreamSheet() {
       className: "btn-primary",
       onClick: async () => {
         const wasTransferred = sess.state === "transferred";
+        // 产品改规：成功交给系统后，点「确定」才整笔删除；取消/失败路径不会走到这里。
+        if (wasTransferred) {
+          await removeTransferredLargeExport(sess);
+        }
         endExportStreamSession("done");
         if (wasTransferred) await continueLargeExportBatch();
       },
@@ -2042,6 +2046,7 @@ function onExportProgressMessage(event) {
 }
 
 async function removeTransferredLargeExport(sess = state.exportStream) {
+  // 仅在完成态点「确定」时调用；transferred 当时不删。
   if (!sess || sess.state !== "transferred" || sess.libraryRemoved || sess.libraryRemoveStarted) return;
   const outcome = "complete";
   if (!shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome })) return;
@@ -2080,14 +2085,7 @@ function onExportEndMessage(event) {
     bumpActivity();
   }
   renderExportStreamSheet();
-  // 进入 transferred 时立刻从库里移除当前这一条，点「确定」前库里就不再显示。
-  if (state.exportStream?.state === "transferred") {
-    removeTransferredLargeExport(state.exportStream)
-      .catch(() => {})
-      .finally(() => {
-        if (state.exportStream) renderExportStreamSheet();
-      });
-  }
+  // 进入 transferred 时库里仍保留；用户回到应用点「确定」后再整笔删除（见完成态按钮）。
 }
 
 function onExportDownloadStarted(event) {
@@ -2639,7 +2637,24 @@ async function loadCurrentVideo(autoplay) {
   try {
     const enc = await readEncryptedVideo(item.id);
     if (gen !== state.playGen) return;
-    if (!enc) throw new Error("加密文件丢失，可能已被系统清理。请从备份恢复。");
+    if (!enc) {
+      hideProgress();
+      openSheet({
+        title: "无法查看",
+        body: "这部视频的加密文件已经不在本机（可能上次导出删到一半，或被系统清理）。可以从资料库移除这条，也可以之后从备份恢复。",
+        actions: [
+          {
+            label: "从资料库移除",
+            className: "btn-danger",
+            onClick: async () => {
+              await performDelete(item, "library");
+            },
+          },
+          { label: "关闭", className: "btn-ghost" },
+        ],
+      });
+      return;
+    }
     const mime = item.mime || guessMime(item.name);
     const streaming = await ensurePlayController();
     if (gen !== state.playGen) return;

@@ -438,10 +438,11 @@ describe("大文件导出流式解密", () => {
     assert.ok(mixed.includes(EXPORT_LARGE_KEEP_NOTE));
     assert.ok(mixed.includes(EXPORT_REMOVE_NOTE));
     assert.match(EXPORT_LARGE_KEEP_NOTE, /将开始本机下载|将改为/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /点「确定」/);
     assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /已改为/);
     assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /仍会保留/);
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /下载完成后会从 gitbb 移除/);
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /未完成则不会移除/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /点「确定」后才会从 gitbb 移除/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /未点确定则不会移除|未完成则不会移除/);
     assert.match(EXPORT_REMOVE_NOTE, /会立刻从 gitbb 里移除/);
     assert.notEqual(EXPORT_LARGE_KEEP_NOTE, EXPORT_LARGE_DOWNLOAD_NOTE);
 
@@ -665,11 +666,15 @@ describe("大文件导出流式解密", () => {
     assert.equal(shouldSuppressAutoLock({ exportStreamActive: false, busy: 0 }), false);
   });
 
-  it("问题 10：大文件进入 transferred 立即从库里移除，批量不因删除错位", () => {
+  it("问题 14：大文件 transferred 时仍保留，点确定后才整笔删除；半删可自愈", () => {
     const app = readRoot("js/app.js");
     const endFn = extractTopLevelFunction(app, "onExportEndMessage");
-    assert.match(endFn, /state\.exportStream\?\.state === "transferred"/);
-    assert.match(endFn, /removeTransferredLargeExport\(state\.exportStream\)/);
+    // 刚进入 transferred 不再立刻删库
+    assert.equal(/removeTransferredLargeExport\(state\.exportStream\)/.test(endFn), false);
+
+    const renderFn = extractTopLevelFunction(app, "renderExportStreamSheet");
+    assert.match(renderFn, /removeTransferredLargeExport\(sess\)/);
+    assert.match(renderFn, /endExportStreamSession\("done"\)/);
 
     const removeFn = extractTopLevelFunction(app, "removeTransferredLargeExport");
     assert.match(removeFn, /sess\.state !== "transferred"/);
@@ -681,10 +686,17 @@ describe("大文件导出流式解密", () => {
     assert.match(delFn, /streamTransferred/);
     assert.match(delFn, /stream\.state === "transferred"/);
 
+    const loadFn = extractTopLevelFunction(app, "loadCurrentVideo");
+    assert.match(loadFn, /无法查看/);
+    assert.match(loadFn, /从资料库移除/);
+    assert.match(loadFn, /performDelete\(item,\s*"library"\)/);
+
     const beginFn = extractTopLevelFunction(app, "beginLargeExportBatch");
     assert.equal(/batch\.ids\s*=\s*items\.map/.test(beginFn), false);
     assert.match(beginFn, /while\s*\(\s*index\s*<\s*ids\.length\s*\)/);
 
+    const pending = exportStreamStatusLines({ state: "transferred", plainSize: 10, sentBytes: 10 });
+    assert.ok(pending.lines.some((line) => line.includes("点「确定」") && line.includes("移除")));
     const done = exportStreamStatusLines({ state: "transferred", plainSize: 10, sentBytes: 10, libraryRemoved: true });
     assert.ok(done.lines.some((line) => line.includes("已从 gitbb 移除")));
     assert.equal(done.lines.some((line) => line.includes("仍保留")), false);
