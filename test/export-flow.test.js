@@ -603,6 +603,51 @@ describe("大文件导出流式解密", () => {
     assert.match(abortFn, /resolveDone/);
   });
 
+  it("问题 12：大文件直出进行中接入 canAutoLock，避免闲置锁回密码页", () => {
+    const app = readRoot("js/app.js");
+    const armFn = extractTopLevelFunction(app, "armIdleTimer");
+    assert.match(armFn, /canAutoLock\s*\(/);
+    assert.match(armFn, /if\s*\(\s*!canAutoLock\s*\(\s*\)\s*\)/);
+    // 定时器回调里也要再看一次，避免导出开始前已排队的 10 分钟计时误锁。
+    assert.match(armFn, /setTimeout\s*\(\s*\(\s*\)\s*=>\s*\{[\s\S]*canAutoLock\s*\(/);
+
+    const canFn = extractTopLevelFunction(app, "canAutoLock");
+    assert.match(canFn, /exportStreamActive/);
+    assert.match(canFn, /shouldSuppressAutoLock/);
+    assert.match(canFn, /starting/);
+    assert.match(canFn, /streaming/);
+    assert.match(canFn, /stalled/);
+    // transferred / failed 等终态不应继续抑制（完成后恢复正常闲置锁定）。
+    assert.equal(/transferred/.test(canFn), false);
+
+    const startFn = app.slice(
+      app.indexOf("async function startLargeExportStream"),
+      app.indexOf("async function filesForHandoff")
+    );
+    const startEvt = startFn.indexOf('type: "start"');
+    const armAfterStart = startFn.indexOf("armIdleTimer()", startEvt);
+    assert.ok(startEvt >= 0 && armAfterStart > startEvt);
+
+    const progFn = extractTopLevelFunction(app, "onExportProgressMessage");
+    assert.match(progFn, /armIdleTimer\s*\(/);
+
+    const endFn = extractTopLevelFunction(app, "onExportEndMessage");
+    assert.match(endFn, /isExportStreamTerminal/);
+    assert.match(endFn, /bumpActivity\s*\(/);
+
+    // 策略层：流式导出进行中抑制；后台过久才放开；完成后不抑制。
+    assert.equal(shouldSuppressAutoLock({ exportStreamActive: true, busy: 0 }), true);
+    assert.equal(
+      shouldSuppressAutoLock({ exportStreamActive: true, exportHiddenMs: 5 * 60 * 1000, busy: 0 }),
+      true
+    );
+    assert.equal(
+      shouldSuppressAutoLock({ exportStreamActive: true, exportHiddenMs: 11 * 60 * 1000, busy: 0 }),
+      false
+    );
+    assert.equal(shouldSuppressAutoLock({ exportStreamActive: false, busy: 0 }), false);
+  });
+
   it("decryptPvidBlob 在读数据前拒绝过大文件", async () => {
     const header = encodePvidHeader(DECRYPT_BLOB_MAX_BYTES + 1);
     const blob = new Blob([header]);
