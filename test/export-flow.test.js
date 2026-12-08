@@ -59,6 +59,7 @@ import {
   exportSavePanelNote,
   exportDownloadPath,
   exportSkipsFullPlaintext,
+  exportNavigationStoresPlaintext,
   EXPORT_FULL_PLAIN_MAX_BYTES,
   byteWindow,
   MSG_EXPORT_OPEN,
@@ -373,9 +374,8 @@ describe("大文件导出流式解密", () => {
     assert.equal(/createObjectURL/.test(handoffFn), false);
     assert.equal(/createObjectURL/.test(streamFn), false);
     assert.equal(/decryptPvidBlob/.test(streamFn), false);
-    assert.match(streamFn, /writeExportPlain/);
-    assert.match(streamFn, /decryptPvidToWritable/);
-    assert.match(streamFn, /readExportPlain/);
+    assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(streamFn), false);
+    assert.match(streamFn, /streamDownload\s*=\s*true/);
     assert.match(streamFn, /type:\s*"ready"/);
     assert.equal(/navigator\.share/.test(streamFn), false);
     assert.equal(/openExportStreamHandoff/.test(streamFn), false);
@@ -391,7 +391,7 @@ describe("大文件导出流式解密", () => {
     const blobBranch = saveFn.slice(saveFn.indexOf("if (!sess.plainFile)"));
     assert.equal(/createElement\(\s*["']iframe["']\s*\)/.test(blobBranch), false);
     assert.match(sw, /export-download/);
-    assert.match(sw, /gitbb-v24/);
+    assert.match(sw, /gitbb-v25/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     const namedPath = exportDownloadPath("tmp", "tok", "假期.mp4");
     assert.match(namedPath, /export-download\/tmp\//);
@@ -584,7 +584,7 @@ describe("大文件导出流式解密", () => {
 
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v24/);
+    assert.match(sw, /gitbb-v25/);
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
     assert.match(app, /startLargeExportStream/);
@@ -599,8 +599,8 @@ describe("大文件导出流式解密", () => {
       app.indexOf("async function handoffPlainExport")
     );
     assert.equal(/decryptPvidBlob/.test(startLarge), false);
-    assert.match(startLarge, /writeExportPlain/);
-    assert.match(startLarge, /decryptPvidToWritable/);
+    assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(startLarge), false);
+    assert.match(startLarge, /streamDownload\s*=\s*true/);
     assert.equal(/createObjectURL/.test(startLarge), false);
     assert.equal(EXPORT_WINDOW_BYTES, 4 * 1024 * 1024);
   });
@@ -647,7 +647,7 @@ describe("大文件导出流式解密", () => {
 
   it("SW waitUntil 等待流结束，abort 发送 end cancelled", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v24/);
+    assert.match(sw, /gitbb-v25/);
     const exportFn = sw.slice(
       sw.indexOf("async function handleExportDownload"),
       sw.indexOf('self.addEventListener("message"')
@@ -722,7 +722,8 @@ describe("大文件导出流式解密", () => {
     assert.equal(/finishLargeExportShareSuccess/.test(startFn), false);
     assert.equal(/navigator\.share/.test(startFn), false);
     assert.match(startFn, /type:\s*"ready"/);
-    assert.match(startFn, /plainFile/);
+    assert.match(startFn, /streamDownload\s*=\s*true/);
+    assert.equal(/plainFile/.test(startFn), false);
     const saveFn = extractTopLevelFunction(app, "confirmLargeExportShare");
     const clickAt = saveFn.indexOf("link.click()");
     const removeAt = saveFn.indexOf("removeTransferredLargeExport");
@@ -791,9 +792,8 @@ describe("大文件导出流式解密", () => {
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function filesForHandoff")
     );
-    assert.match(startFn, /writeExportPlain/);
-    assert.match(startFn, /decryptPvidToWritable/);
-    assert.match(startFn, /readExportPlain/);
+    assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(startFn), false);
+    assert.match(startFn, /streamDownload\s*=\s*true/);
     assert.match(startFn, /type:\s*"ready"/);
     assert.equal(/navigator\.share/.test(startFn), false);
     assert.equal(/openExportStreamHandoff/.test(startFn), false);
@@ -873,7 +873,8 @@ describe("大文件导出流式解密", () => {
       app.indexOf("async function filesForHandoff")
     );
     assert.match(startFn, /nameMime/);
-    assert.match(startFn, /readExportPlain/);
+    assert.equal(/readExportPlain|writeExportPlain/.test(startFn), false);
+    assert.match(startFn, /streamDownload\s*=\s*true/);
     assert.equal(/navigator\.share/.test(startFn), false);
 
     const starting = exportStreamStatusLines({ state: "starting", plainSize: 10, sentBytes: 0 }, { wakeLockOk: true });
@@ -904,13 +905,9 @@ describe("大文件导出流式解密", () => {
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function filesForHandoff")
     );
-    const guardAt = startFn.indexOf("exportSkipsFullPlaintext");
-    const writeAt = startFn.indexOf("writeExportPlain");
-    assert.ok(guardAt >= 0 && writeAt > guardAt);
-    const oversize = startFn.slice(guardAt, writeAt);
-    assert.match(oversize, /streamDownload\s*=\s*true/);
-    assert.match(oversize, /type:\s*"ready"/);
-    assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(oversize), false);
+    assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(startFn), false);
+    assert.match(startFn, /streamDownload\s*=\s*true/);
+    assert.match(startFn, /type:\s*"ready"/);
     const synth = extractTopLevelFunction(app, "createSyntheticVideo");
     assert.match(synth, /byteWindow\(/);
     assert.equal(/\|\s*0/.test(synth), false);
@@ -957,10 +954,23 @@ describe("大文件导出流式解密", () => {
     const streamBranch = saveFn.slice(saveFn.indexOf("if (sess.streamDownload)"), saveFn.indexOf("if (!sess.plainFile)"));
     assert.match(streamBranch, /exportDownloadPath/);
     assert.match(streamBranch, /ensureExportDownloadFrame/);
-    assert.match(streamBranch, /frame\.src\s*=\s*href/);
-    assert.equal(/link\.click\(\)/.test(streamBranch), false);
+    assert.match(streamBranch, /link\.download/);
+    assert.match(streamBranch, /link\.target\s*=\s*frame\.name/);
+    assert.match(streamBranch, /link\.click\(\)/);
+    assert.equal(/frame\.src\s*=/.test(streamBranch), false);
     assert.equal(/location\.(href|assign|replace)/.test(streamBranch), false);
     assert.equal(/target\s*=\s*["']_blank["']/.test(streamBranch), false);
+    assert.equal(exportNavigationStoresPlaintext("iframe"), true);
+    assert.equal(exportNavigationStoresPlaintext("document"), true);
+    assert.equal(exportNavigationStoresPlaintext(""), false);
+    const exportFn = readRoot("sw.js").slice(
+      readRoot("sw.js").indexOf("async function handleExportDownload"),
+      readRoot("sw.js").indexOf("self.addEventListener(\"message\"")
+    );
+    const guardAt = exportFn.indexOf("exportNavigationStoresPlaintext");
+    const askAt = exportFn.indexOf("askAnyWindowClient");
+    assert.ok(guardAt >= 0 && askAt > guardAt);
+    assert.match(exportFn, /status:\s*204/);
     const frameFn = extractTopLevelFunction(app, "ensureExportDownloadFrame");
     assert.match(frameFn, /gitbb-export-frame/);
     assert.match(frameFn, /createElement\(\s*["']iframe["']\s*\)/);
@@ -1052,15 +1062,7 @@ describe("导出暂存不要留下明文副本", () => {
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function filesForHandoff")
     );
-    const writeAt = startFn.indexOf("await writeExportPlain");
-    assert.ok(writeAt > 0);
-    const after = startFn.slice(writeAt);
-    const mismatches = [...after.matchAll(/if \(!state\.exportStream \|\| state\.exportStream\.sid !== sid\)/g)];
-    assert.ok(mismatches.length >= 3);
-    for (const hit of mismatches) {
-      const window = after.slice(hit.index, hit.index + 160);
-      assert.match(window, /deleteExportPlain\(tempId\)/);
-    }
+    assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(startFn), false);
     const endFn = extractTopLevelFunction(app, "endExportStreamSession");
     assert.match(endFn, /deleteExportPlain/);
     assert.equal(/deleteEncryptedVideo/.test(endFn), false);
@@ -1263,7 +1265,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v24/);
+    assert.match(sw, /gitbb-v25/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);

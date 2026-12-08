@@ -120,7 +120,6 @@ import {
   exportSavePanelNote,
   exportDownloadPath,
   exportLargeDownloadMime,
-  exportSkipsFullPlaintext,
   byteWindow,
   EXPORT_LARGE_SAVE_TO_FILES_HINT,
   EXPORT_DONE_LABEL,
@@ -1734,15 +1733,23 @@ async function confirmLargeExportShare() {
       toast(exportFailText("no-controller"));
       return;
     }
-    // 超过 4GiB 不把整份明文放进 Blob URL，也不走 Web Share。用户这次点击才开始按需解密下载。
+    // 不把下载地址设成框架的 src。那样 WebKit 会把整段明文当成文档留在本站数据里，体积一直涨。
+    // 用 download + 框架名：顶层页面不被换掉；若请求变成文档或框架导航，服务线程不返回正文。
     const href = exportDownloadPath(sess.sid, sess.token, sess.fileName);
     const frame = ensureExportDownloadFrame();
+    const link = document.createElement("a");
+    link.href = href;
+    link.download = sess.fileName || "export.bin";
+    link.target = frame.name;
+    document.body.append(link);
     try {
-      frame.src = href;
+      link.click();
     } catch {
+      link.remove();
       toast("系统没能开始保存。加密副本仍留在库里。");
       return;
     }
+    link.remove();
     sess.userSaveRequested = true;
     const sid = sess.sid;
     applyExportStreamEvent({ type: "start", at: Date.now() });
@@ -2330,132 +2337,23 @@ async function startLargeExportStream(item) {
     }, EXPORT_SESSION_HARD_CAP_MS),
   };
 
-  if (exportSkipsFullPlaintext(header.originalSize)) {
-    // 5GB、6GB 超过 WebKit 4GiB 整文件读取上限。先写一份明文会在「保存到文件」出现前失败。
-    if (!navigator.serviceWorker?.controller) {
-      applyExportStreamEvent({ type: "fail", failReason: "no-controller", at: Date.now() });
-      if (state.exportStream && state.exportStream.sid === sid) {
-        state.exportStream.sheetHidden = false;
-        releaseExportStreamTransport();
-        renderExportStreamSheet();
-      }
-      return;
-    }
-    state.exportStream.streamDownload = true;
-    state.exportStream.mime = exportLargeDownloadMime();
-    applyExportStreamEvent({ type: "ready", sent: 0, at: Date.now() });
-    if (!state.exportStream || state.exportStream.sid !== sid) return;
-    state.exportStream.sheetHidden = false;
-    state.exportStream.downloadStarted = false;
-    renderExportStreamSheet();
-    return;
-  }
-
-  try {
-    await writeExportPlain(
-      tempId,
-      async (writable) => {
-        await decryptPvidToWritable(state.dekKey, enc, writable, {
-          signal: abortController?.signal,
-          onProgress: (done, total) => {
-            if (state.exportStream?.sid !== sid) return;
-            const at = Date.now();
-            if (!state.exportRateMeter) state.exportRateMeter = createRateMeter();
-            const meter = state.exportRateMeter.update(done, at);
-            const etaSec = state.exportRateMeter.etaSec(Math.max(0, (total || 0) - done));
-            if (state.exportStream.state === "starting") {
-              applyExportStreamEvent({ type: "started", at });
-            }
-            applyExportStreamEvent({
-              type: "progress",
-              sent: done,
-              at,
-              rateBps: meter.rateBps,
-              etaSec,
-            });
-            armIdleTimer();
-            if (!state.exportStream.sheetHidden) renderExportStreamSheet();
-          },
-        });
-      },
-      { fileName, mime, expectedBytes: header.originalSize }
-    );
-
-    if (!state.exportStream || state.exportStream.sid !== sid) {
-      await deleteExportPlain(tempId);
-      return;
-    }
-    if (abortController?.signal?.aborted) {
-      await cancelExportStream("user-cancel");
-      return;
-    }
-
-    // 解密完成停在 ready。不要在这里 share：长任务之后没有用户激活，
-    // 而且大视频的 Web Share 会杀页或打开网盘预览。等用户点「保存到文件」。
-    const plainFile = await readExportPlain(tempId, { fileName });
-    if (!state.exportStream || state.exportStream.sid !== sid) {
-      await deleteExportPlain(tempId);
-      return;
-    }
-    if (!plainFile || plainFile.size !== header.originalSize) {
-      const temp = state.exportStream.tempPlainId;
-      state.exportStream.tempPlainId = null;
-      if (temp) deleteExportPlain(temp).catch(() => {});
-      applyExportStreamEvent({ type: "fail", failReason: "no-opfs", at: Date.now() });
+  // 大文件不再先写一份明文到 OPFS。那份会按原视频大小把本站数据撑上去，解密过程中一直涨。
+  if (!navigator.serviceWorker?.controller) {
+    applyExportStreamEvent({ type: "fail", failReason: "no-controller", at: Date.now() });
+    if (state.exportStream && state.exportStream.sid === sid) {
       state.exportStream.sheetHidden = false;
       releaseExportStreamTransport();
       renderExportStreamSheet();
-      return;
     }
-    applyExportStreamEvent({ type: "started", at: Date.now() });
-    applyExportStreamEvent({
-      type: "progress",
-      sent: header.originalSize,
-      at: Date.now(),
-    });
-    applyExportStreamEvent({
-      type: "ready",
-      sent: header.originalSize,
-      at: Date.now(),
-    });
-    if (!state.exportStream || state.exportStream.sid !== sid) {
-      await deleteExportPlain(tempId);
-      return;
-    }
-    state.exportStream.plainFile = plainFile;
-    state.exportStream.sheetHidden = false;
-    state.exportStream.downloadStarted = false;
-    state.exportStream.downloadUrls = [];
-    if (state.exportStreamTimers?.stall) {
-      clearInterval(state.exportStreamTimers.stall);
-      state.exportStreamTimers.stall = null;
-    }
-    renderExportStreamSheet();
-  } catch (err) {
-    if (!state.exportStream || state.exportStream.sid !== sid) {
-      await deleteExportPlain(tempId);
-      return;
-    }
-    const temp = state.exportStream.tempPlainId;
-    state.exportStream.tempPlainId = null;
-    if (temp) deleteExportPlain(temp).catch(() => {});
-    if (err?.name === "AbortError" || abortController?.signal?.aborted) {
-      applyExportStreamEvent({ type: "cancel", failReason: "user-cancel", at: Date.now() });
-    } else {
-      const code =
-        err?.code === "QUOTA"
-          ? "no-opfs"
-          : err?.code === "TOO_LARGE_FOR_MEMORY" || err?.code === "NO_OPFS"
-            ? "no-opfs"
-            : err?.code === "DECRYPT_FAIL" || err?.code === "BAD_PVID"
-              ? "bad-pvid"
-              : "sw-gone";
-      applyExportStreamEvent({ type: "fail", failReason: code, at: Date.now() });
-    }
-    state.exportStream.sheetHidden = false;
-    releaseExportStreamTransport();
-    renderExportStreamSheet();
+    return;
   }
+  state.exportStream.streamDownload = true;
+  state.exportStream.mime = exportLargeDownloadMime();
+  applyExportStreamEvent({ type: "ready", sent: 0, at: Date.now() });
+  if (!state.exportStream || state.exportStream.sid !== sid) return;
+  state.exportStream.sheetHidden = false;
+  state.exportStream.downloadStarted = false;
+  renderExportStreamSheet();
 }
 
 

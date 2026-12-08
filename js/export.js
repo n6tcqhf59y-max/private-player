@@ -66,6 +66,20 @@ export function exportSkipsFullPlaintext(size) {
   return (Number(size) || 0) > EXPORT_FULL_PLAIN_MAX_BYTES;
 }
 
+/**
+ * 把解密结果装进文档或框架时，WebKit 会把整段明文留在本站数据里。
+ * 这类请求不能带回视频正文。空 destination 才是下载管理器，可以流式交出。
+ */
+export function exportNavigationStoresPlaintext(destination) {
+  return (
+    destination === "document" ||
+    destination === "iframe" ||
+    destination === "frame" ||
+    destination === "embed" ||
+    destination === "object"
+  );
+}
+
 /** 半开区间 [start, end)，不用 ToInt32（`| 0` 会把 5GB、6GB 的偏移折回 2GB 以内）。 */
 export function byteWindow(start, end, size) {
   const total = Math.max(0, Number(size) || 0);
