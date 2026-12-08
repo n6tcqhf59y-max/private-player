@@ -412,7 +412,7 @@ describe("大文件导出流式解密", () => {
     const blobBranch = saveFn.slice(saveFn.indexOf("if (!sess.plainFile)"));
     assert.equal(/createElement\(\s*["']iframe["']\s*\)/.test(blobBranch), false);
     assert.match(sw, /export-download/);
-    assert.match(sw, /gitbb-v30/);
+    assert.match(sw, /gitbb-v31/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     const namedPath = exportDownloadPath("tmp", "tok", "假期.mp4");
     assert.match(namedPath, /export-download\/tmp\//);
@@ -605,7 +605,7 @@ describe("大文件导出流式解密", () => {
 
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v30/);
+    assert.match(sw, /gitbb-v31/);
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
     assert.match(app, /startLargeExportStream/);
@@ -668,7 +668,7 @@ describe("大文件导出流式解密", () => {
 
   it("SW waitUntil 等待流结束，abort 发送 end cancelled", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v30/);
+    assert.match(sw, /gitbb-v31/);
     const exportFn = sw.slice(
       sw.indexOf("async function handleExportDownload"),
       sw.indexOf('self.addEventListener("message"')
@@ -988,10 +988,10 @@ describe("大文件导出流式解密", () => {
       readRoot("sw.js").indexOf("async function handleExportDownload"),
       readRoot("sw.js").indexOf("self.addEventListener(\"message\"")
     );
-    const guardAt = exportFn.indexOf("exportNavigationStoresPlaintext");
-    const askAt = exportFn.indexOf("askAnyWindowClient");
-    assert.ok(guardAt >= 0 && askAt > guardAt);
-    assert.match(exportFn, /status:\s*204/);
+    assert.equal(/status:\s*204/.test(exportFn), false);
+    assert.match(exportFn, /Content-Disposition/);
+    assert.match(exportFn, /contentDispositionAttachment/);
+    assert.match(exportFn, /askAnyWindowClient/);
     const frameFn = extractTopLevelFunction(app, "ensureExportDownloadFrame");
     assert.match(frameFn, /gitbb-export-frame/);
     assert.match(frameFn, /createElement\(\s*["']iframe["']\s*\)/);
@@ -1287,7 +1287,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v30/);
+    assert.match(sw, /gitbb-v31/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);

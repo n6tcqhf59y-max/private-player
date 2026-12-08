@@ -67,8 +67,8 @@ export function exportSkipsFullPlaintext(size) {
 }
 
 /**
- * 把解密结果装进文档或框架时，WebKit 会把整段明文留在本站数据里。
- * 这类请求不能带回视频正文。空 destination 才是下载管理器，可以流式交出。
+ * iPhone 的「保存到文件」经常是文档或框架导航，不是空 destination 的下载。
+ * 这些请求也必须带回视频附件。返回空内容时，系统会把当前网页存成 HTML。
  */
 export function exportNavigationStoresPlaintext(destination) {
   return (

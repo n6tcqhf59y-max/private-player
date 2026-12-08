@@ -1,6 +1,6 @@
 /* 只缓存程序文件，绝不缓存用户文件。 */
 
-const CACHE = "gitbb-v30";
+const CACHE = "gitbb-v31";
 const ASSETS = [
   "./",
   "./index.html",
@@ -348,26 +348,12 @@ async function pullExportRange(client, sid, token, start, endExclusive) {
   throw lastErr || new Error("pull-failed");
 }
 
-function exportNavigationStoresPlaintext(destination) {
-  return (
-    destination === "document" ||
-    destination === "iframe" ||
-    destination === "frame" ||
-    destination === "embed" ||
-    destination === "object"
-  );
-}
-
 async function handleExportDownload(event, url) {
   const sid = exportDownloadId(url);
   const token = url.searchParams.get("s") || "";
   if (!sid || !token) return new Response("找不到导出文件", { status: 404 });
-  if (exportNavigationStoresPlaintext(event.request.destination)) {
-    return new Response(null, {
-      status: 204,
-      headers: { "Cache-Control": "no-store" },
-    });
-  }
+  // iPhone 把「保存到文件」当成框架或文档导航，不会给空的 destination。
+  // 这种请求若返回空内容，系统就会把当前网页存成 HTML。这里仍按附件交出视频。
 
   let opened;
   try {

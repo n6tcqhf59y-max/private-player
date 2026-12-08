@@ -1745,8 +1745,8 @@ async function confirmLargeExportShare() {
       toast(exportFailText("no-controller"));
       return;
     }
-    // 不把下载地址设成框架的 src。那样 WebKit 会把整段明文当成文档留在本站数据里，体积一直涨。
-    // 用 download + 框架名：顶层页面不被换掉；若请求变成文档或框架导航，服务线程不返回正文。
+    // 不把下载地址设成框架的 src，避免 WebKit 把整段明文当成文档留在本站数据里。
+    // 用 download + 框架名：顶层页面不被换掉。iPhone 仍会把它当成框架导航，服务线程要按附件返回视频，否则系统会把当前网页存成 HTML。
     const href = exportDownloadPath(sess.sid, sess.token, sess.fileName);
     const frame = ensureExportDownloadFrame();
     const link = document.createElement("a");
