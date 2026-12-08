@@ -1801,6 +1801,15 @@ function releaseExportStreamTransport() {
   }
 }
 
+/** 从系统预览/后台回到前台时，把完成态面板再亮出来，避免只能划掉后台。 */
+function restoreExportStreamSheetIfNeeded() {
+  const sess = state.exportStream;
+  if (!sess) return;
+  if (!isExportStreamTerminal(sess.state) && sess.state !== "stalled") return;
+  sess.sheetHidden = false;
+  renderExportStreamSheet();
+}
+
 function endExportStreamSession(reason) {
   releaseExportStreamTransport();
   if (state.exportStream) {
@@ -1897,6 +1906,14 @@ function renderExportStreamSheet() {
     title: view.title,
     body: wrap,
     persist: !isExportStreamTerminal(sess.state) && sess.state !== "stalled",
+    // 完成态点遮罩可关掉面板回到资料库；不在这里删库（删库只在点「确定」）。
+    onDismiss: isExportStreamTerminal(sess.state)
+      ? () => {
+          if (state.exportStream && state.exportStream.sid === sess.sid) {
+            endExportStreamSession("dismiss");
+          }
+        }
+      : null,
     actions,
   });
 }
@@ -3672,6 +3689,9 @@ function bindEvents() {
 
   document.addEventListener("pointerdown", bumpActivity, { passive: true });
   document.addEventListener("keydown", bumpActivity);
+  window.addEventListener("pageshow", () => {
+    restoreExportStreamSheetIfNeeded();
+  });
   document.addEventListener("visibilitychange", () => {
     appendDiagEvent({ kind: "visibility", hidden: document.hidden }).catch(() => {});
     if (state.exportStream && !isExportStreamTerminal(state.exportStream.state)) {
@@ -3699,6 +3719,7 @@ function bindEvents() {
       return;
     }
     resumeIdleClock();
+    restoreExportStreamSheetIfNeeded();
     if (state.currentView === "view-player" && !$("playerVideo").paused) {
       tryWakeLock();
     }

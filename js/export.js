@@ -633,10 +633,13 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
     lines.push(`已全部交给系统（${formatBytesSafe(total)}）。`);
     if (session?.libraryRemoved) {
       lines.push("请在系统提示或「文件」›下载项里确认。这条加密视频已从 gitbb 移除。");
+      lines.push("点「确定」关闭本面板并回到资料库。");
     } else if (session?.libraryRemoveFailed) {
       lines.push("请在系统提示或「文件」›下载项里确认。没能从 gitbb 移除这条加密视频，它仍在库里。");
+      lines.push("点「确定」关闭本面板并回到资料库。");
     } else {
-      lines.push("请在系统提示或「文件」›下载项里确认。回到本应用后点「确定」，才会从 gitbb 移除这条加密视频。");
+      lines.push("若还停在系统预览页，先关掉预览回到本应用。");
+      lines.push("点「确定」关闭本面板并回到资料库；同时会从 gitbb 移除这条加密视频。");
     }
   } else if (state === "interrupted" || state === "failed" || state === "cancelled") {
     lines.push(exportFailText(session?.failReason));

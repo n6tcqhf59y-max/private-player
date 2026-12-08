@@ -696,7 +696,7 @@ describe("大文件导出流式解密", () => {
     assert.match(beginFn, /while\s*\(\s*index\s*<\s*ids\.length\s*\)/);
 
     const pending = exportStreamStatusLines({ state: "transferred", plainSize: 10, sentBytes: 10 });
-    assert.ok(pending.lines.some((line) => line.includes("点「确定」") && line.includes("移除")));
+    assert.ok(pending.lines.some((line) => line.includes("点「确定」") && (line.includes("移除") || line.includes("资料库"))));
     const done = exportStreamStatusLines({ state: "transferred", plainSize: 10, sentBytes: 10, libraryRemoved: true });
     assert.ok(done.lines.some((line) => line.includes("已从 gitbb 移除")));
     assert.equal(done.lines.some((line) => line.includes("仍保留")), false);
@@ -707,6 +707,26 @@ describe("大文件导出流式解密", () => {
       libraryRemoveFailed: true,
     });
     assert.ok(failed.lines.some((line) => line.includes("仍在库里")));
+  });
+
+  it("问题 13：从系统预览回到应用可恢复完成面板并关掉", () => {
+    const app = readRoot("js/app.js");
+    assert.match(app, /function restoreExportStreamSheetIfNeeded/);
+    const restoreFn = extractTopLevelFunction(app, "restoreExportStreamSheetIfNeeded");
+    assert.match(restoreFn, /isExportStreamTerminal/);
+    assert.match(restoreFn, /sheetHidden\s*=\s*false/);
+    assert.match(restoreFn, /renderExportStreamSheet\s*\(/);
+
+    assert.match(app, /pageshow/);
+    assert.match(app, /restoreExportStreamSheetIfNeeded\s*\(/);
+
+    const renderFn = extractTopLevelFunction(app, "renderExportStreamSheet");
+    assert.match(renderFn, /onDismiss/);
+    assert.match(renderFn, /endExportStreamSession\("dismiss"\)/);
+
+    const pending = exportStreamStatusLines({ state: "transferred", plainSize: 10, sentBytes: 10 });
+    assert.ok(pending.lines.some((line) => line.includes("系统预览") || line.includes("关掉预览")));
+    assert.ok(pending.lines.some((line) => line.includes("确定") && line.includes("资料库")));
   });
 
   it("decryptPvidBlob 在读数据前拒绝过大文件", async () => {
