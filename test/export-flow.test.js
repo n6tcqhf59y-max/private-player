@@ -389,11 +389,26 @@ describe("大文件导出流式解密", () => {
     assert.equal(/openExportPlainFile/.test(exportFn), false);
   });
 
-  it("大文件本机下载触发后不得删除库里的加密副本", () => {
+  it("大文件仅在 transferred/complete 后删除库里的加密副本，其它 outcome 不删", () => {
     assert.equal(
       shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "download-triggered" }),
       false
     );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "complete" }),
+      true
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "transferred" }),
+      true
+    );
+    for (const outcome of ["cancelled", "error", "interrupted", "failed", "lock", "start-timeout"]) {
+      assert.equal(
+        shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome }),
+        false,
+        outcome
+      );
+    }
     assert.equal(
       shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: false, outcome: "download-triggered" }),
       true
@@ -408,7 +423,7 @@ describe("大文件导出流式解密", () => {
     );
     const app = readRoot("js/app.js");
     assert.match(app, /startLargeExportStream/);
-    assert.match(app, /软件里的原视频会保留|原视频仍保留|仍会保留/);
+    assert.doesNotMatch(app, /软件里的原视频会保留|原视频仍保留|软件里的原文件仍会保留/);
     assert.equal(/function finishLargeDownloadKeepCopy/.test(app), false);
   });
 
@@ -424,7 +439,9 @@ describe("大文件导出流式解密", () => {
     assert.ok(mixed.includes(EXPORT_REMOVE_NOTE));
     assert.match(EXPORT_LARGE_KEEP_NOTE, /将开始本机下载|将改为/);
     assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /已改为/);
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /仍会保留/);
+    assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /仍会保留/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /下载完成后会从 gitbb 移除/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /未完成则不会移除/);
     assert.match(EXPORT_REMOVE_NOTE, /会立刻从 gitbb 里移除/);
     assert.notEqual(EXPORT_LARGE_KEEP_NOTE, EXPORT_LARGE_DOWNLOAD_NOTE);
 
@@ -646,6 +663,38 @@ describe("大文件导出流式解密", () => {
       false
     );
     assert.equal(shouldSuppressAutoLock({ exportStreamActive: false, busy: 0 }), false);
+  });
+
+  it("问题 10：大文件进入 transferred 立即从库里移除，批量不因删除错位", () => {
+    const app = readRoot("js/app.js");
+    const endFn = extractTopLevelFunction(app, "onExportEndMessage");
+    assert.match(endFn, /state\.exportStream\?\.state === "transferred"/);
+    assert.match(endFn, /removeTransferredLargeExport\(state\.exportStream\)/);
+
+    const removeFn = extractTopLevelFunction(app, "removeTransferredLargeExport");
+    assert.match(removeFn, /sess\.state !== "transferred"/);
+    assert.match(removeFn, /shouldDeleteEncryptedCopyAfterHandoff\(\{\s*largeDownload:\s*true/);
+    assert.match(removeFn, /performDelete\(item,\s*"export-large"\)/);
+    assert.match(removeFn, /libraryRemoveStarted/);
+
+    const delFn = extractTopLevelFunction(app, "performDelete");
+    assert.match(delFn, /streamTransferred/);
+    assert.match(delFn, /stream\.state === "transferred"/);
+
+    const beginFn = extractTopLevelFunction(app, "beginLargeExportBatch");
+    assert.equal(/batch\.ids\s*=\s*items\.map/.test(beginFn), false);
+    assert.match(beginFn, /while\s*\(\s*index\s*<\s*ids\.length\s*\)/);
+
+    const done = exportStreamStatusLines({ state: "transferred", plainSize: 10, sentBytes: 10, libraryRemoved: true });
+    assert.ok(done.lines.some((line) => line.includes("已从 gitbb 移除")));
+    assert.equal(done.lines.some((line) => line.includes("仍保留")), false);
+    const failed = exportStreamStatusLines({
+      state: "transferred",
+      plainSize: 10,
+      sentBytes: 10,
+      libraryRemoveFailed: true,
+    });
+    assert.ok(failed.lines.some((line) => line.includes("仍在库里")));
   });
 
   it("decryptPvidBlob 在读数据前拒绝过大文件", async () => {

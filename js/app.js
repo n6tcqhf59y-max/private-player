@@ -1297,7 +1297,7 @@ function plainExportWarningBody(items) {
   if (allLargeExportItems(list)) {
     const big = document.createElement("p");
     big.textContent =
-      "将直接保存，不会先在手机上生成一份明文副本。软件里的原视频会保留。请保持屏幕常亮并留在本应用。";
+      "将直接保存，不会先在手机上生成一份明文副本。下载完成后会从 gitbb 移除这条加密视频；未完成则不会移除。请保持屏幕常亮并留在本应用。";
     wrap.append(big);
     const needSpace = list.some((item) => (Number(item.size) || 0) >= 1024 * 1024 * 1024);
     if (needSpace) {
@@ -1404,7 +1404,13 @@ async function performDelete(item, cause) {
   if (cause === "export") {
     const exp = state.plainExport;
     const entry = exp?.entries?.find((row) => row.item.id === item.id);
-    if (!entry || !deletionAllowed(entry.session)) return false;
+    const stream = state.exportStream;
+    const streamTransferred = Boolean(
+      stream && stream.state === "transferred" && (stream.videoId === item.id || stream.item?.id === item.id)
+    );
+    if ((!entry || !deletionAllowed(entry.session)) && !streamTransferred) return false;
+  } else if (cause === "export-large") {
+    // 大文件直出已进入 transferred；用户可能已点「确定」清掉会话，仍允许删当前这条。
   } else if (cause !== "library") {
     return false;
   }
@@ -1427,7 +1433,7 @@ async function performDelete(item, cause) {
     renderLibrary();
     const oneAtATime = state.plainExport?.mode === "sequential" || !state.exportBatch || state.exportBatch.ids.length < 2;
     if (cause !== "export" || oneAtATime) {
-      toast(cause === "export" ? "已从 gitbb 移除" : "已删除");
+      toast(cause === "export" || cause === "export-large" ? "已从 gitbb 移除" : "已删除");
     }
     return true;
   } catch (err) {
@@ -1499,35 +1505,35 @@ function probeShareFiles(items) {
 
 async function beginLargeExportBatch() {
   const batch = state.exportBatch;
-  const ids = batch?.ids || [];
-  const items = ids
-    .map((id) => state.catalog.videos.find((video) => video.id === id))
-    .filter(Boolean);
-  if (!items.length) return;
-  const index = Math.max(0, Number(batch.index) || 0);
-  if (index >= items.length) {
-    await continueLargeExportBatch();
-    return;
+  if (!batch) return;
+  // ids 保持导出开始时的顺序；已从库里移除的项只跳过，不从 ids 里删，避免下标错位跳过下一条。
+  const ids = Array.isArray(batch.ids) ? batch.ids : [];
+  let index = Math.max(0, Number(batch.index) || 0);
+  while (index < ids.length) {
+    const item = state.catalog.videos.find((video) => video.id === ids[index]);
+    if (item) {
+      batch.index = index;
+      await startLargeExportStream(item);
+      return;
+    }
+    index += 1;
   }
-  batch.ids = items.map((item) => item.id);
-  batch.index = index;
-  await startLargeExportStream(items[index]);
+  await continueAfterLargeBatchDone(batch);
+}
+
+async function continueAfterLargeBatchDone(batch) {
+  const smallIds = Array.isArray(batch?.pendingSmallIds) ? batch.pendingSmallIds.filter(Boolean) : [];
+  state.exportBatch = smallIds.length ? { ids: smallIds, index: 0 } : null;
+  if (smallIds.length) {
+    await decryptExportBatch();
+  }
 }
 
 async function continueLargeExportBatch() {
   const batch = state.exportBatch;
   if (!batch) return;
-  const next = (Number(batch.index) || 0) + 1;
-  if (next < (batch.ids || []).length) {
-    batch.index = next;
-    await beginLargeExportBatch();
-    return;
-  }
-  const smallIds = Array.isArray(batch.pendingSmallIds) ? batch.pendingSmallIds.filter(Boolean) : [];
-  state.exportBatch = smallIds.length ? { ids: smallIds, index: 0 } : null;
-  if (smallIds.length) {
-    await decryptExportBatch();
-  }
+  batch.index = (Number(batch.index) || 0) + 1;
+  await beginLargeExportBatch();
 }
 
 async function decryptExportBatch() {
@@ -2035,6 +2041,26 @@ function onExportProgressMessage(event) {
   if (!sess.sheetHidden) renderExportStreamSheet();
 }
 
+async function removeTransferredLargeExport(sess = state.exportStream) {
+  if (!sess || sess.state !== "transferred" || sess.libraryRemoved || sess.libraryRemoveStarted) return;
+  const outcome = "complete";
+  if (!shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome })) return;
+  sess.libraryRemoveStarted = true;
+  const item =
+    (sess.item && sess.item.id ? sess.item : null) ||
+    state.catalog.videos.find((video) => video.id === sess.videoId) ||
+    null;
+  if (!item?.id) {
+    sess.libraryRemoveFailed = true;
+    return;
+  }
+  const ok = await performDelete(item, "export-large");
+  if (state.exportStream && state.exportStream.sid === sess.sid) {
+    state.exportStream.libraryRemoved = Boolean(ok);
+    state.exportStream.libraryRemoveFailed = !ok;
+  }
+}
+
 function onExportEndMessage(event) {
   const data = event.data;
   if (!data || data.type !== MSG_EXPORT_END) return;
@@ -2048,11 +2074,19 @@ function onExportEndMessage(event) {
     at: Date.now(),
   });
   if (state.exportStream) state.exportStream.sheetHidden = false;
-  renderExportStreamSheet();
   if (isExportStreamTerminal(state.exportStream?.state)) {
     releaseExportStreamTransport();
     // 传输结束后恢复正常闲置锁定（方案：完成后空闲 10 分钟应可锁定）。
     bumpActivity();
+  }
+  renderExportStreamSheet();
+  // 进入 transferred 时立刻从库里移除当前这一条，点「确定」前库里就不再显示。
+  if (state.exportStream?.state === "transferred") {
+    removeTransferredLargeExport(state.exportStream)
+      .catch(() => {})
+      .finally(() => {
+        if (state.exportStream) renderExportStreamSheet();
+      });
   }
 }
 
