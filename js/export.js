@@ -109,7 +109,7 @@ export function largeSavePreparingLines(size) {
 
 /** 大文件直出时尽量走「存储到文件」；iOS 仍可能出系统预览时的操作说明。 */
 export const EXPORT_LARGE_SAVE_TO_FILES_HINT =
-  "请优先选「存储到文件」。若出现系统预览或「在某某应用中打开」（例如百度网盘），点「更多…」再选「存储到文件」即可；那只是系统建议，不是唯一保存方式。";
+  "请优先选「存储到文件」。若出现系统预览或「在某某应用中打开」（例如百度网盘），点「更多…」再选「存储到文件」即可；那只是系统建议，不是唯一保存方式。存完后关掉该系统页即可回到 gitbb。";
 
 /** 点「保存到系统」之前的说明：大文件走本机下载；完成后回到应用点「确定」才从库里移除，未完成或不点确定不删。 */
 export const EXPORT_LARGE_KEEP_NOTE =
@@ -625,12 +625,13 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
   const lines = [];
   const state = session?.state || "preflight";
   if (state === "starting") {
-    lines.push("正在连接系统下载…");
+    lines.push("正在打开系统保存页…");
+    lines.push("若没出现保存页，请点「打开系统保存」。");
     lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
     if (!wakeLockOk) {
       lines.push("请保持屏幕常亮。若常自动锁屏，可临时把系统自动锁定设为永不。");
     } else {
-      lines.push("请保持屏幕常亮并留在本应用。");
+      lines.push("请保持屏幕常亮；存完关掉系统页即可回到本应用。");
     }
   } else if (state === "streaming") {
     lines.push(`已交给系统 ${formatBytesSafe(sent)} / ${formatBytesSafe(total)}（${pct}%）`);
@@ -659,7 +660,7 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
       lines.push("请在系统提示或「文件」›下载项里确认。没能从 gitbb 移除这条加密视频，它仍在库里。");
       lines.push("点「确定」关闭本面板并回到资料库。");
     } else {
-      lines.push("若还停在系统预览页，先按预览里的「更多…」选「存储到文件」，或关掉预览回到本应用。");
+      lines.push("若系统还开着预览/保存页，先按「更多…」选「存储到文件」，再关掉该页回到本应用。");
       lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
       lines.push("点「确定」关闭本面板并回到资料库；同时会从 gitbb 移除这条加密视频。");
     }

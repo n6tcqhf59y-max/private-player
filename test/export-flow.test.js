@@ -364,8 +364,14 @@ describe("大文件导出流式解密", () => {
     assert.equal(/createObjectURL/.test(streamFn), false);
     assert.equal(/decryptPvidBlob/.test(streamFn), false);
     assert.equal(/readExportPlain/.test(streamFn), false);
-    assert.match(streamFn, /exportDownloadPath/);
-    assert.match(streamFn, /export-download-frame|iframe/);
+    assert.match(streamFn, /openExportStreamHandoff\s*\(/);
+    assert.equal(/export-download-frame|createElement\(["']iframe["']\)/.test(streamFn), false);
+    const openHandoffFn = extractTopLevelFunction(app, "openExportStreamHandoff");
+    assert.match(openHandoffFn, /exportDownloadPath/);
+    assert.match(openHandoffFn, /export-download-link/);
+    assert.match(openHandoffFn, /target\s*=\s*["_']_blank["_']/);
+    assert.match(openHandoffFn, /\.download\s*=/);
+    assert.equal(/createElement\(["']iframe["']\)/.test(openHandoffFn), false);
     assert.match(sw, /export-download/);
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
@@ -554,7 +560,7 @@ describe("大文件导出流式解密", () => {
     assert.match(app, /startLargeExportStream/);
     assert.match(app, /beginLargeExportBatch/);
     assert.match(app, /开始保存/);
-    assert.equal(/function triggerExportStreamDownload/.test(app), false);
+    assert.match(app, /function openExportStreamHandoff/);
     assert.equal(/function finishLargeDownloadKeepCopy/.test(app), false);
     assert.match(app, /MSG_EXPORT_OPEN|gitbb-export-open/);
     // 大文件入口不应再整包 decryptPvidBlob / readExportPlain / createObjectURL
@@ -716,14 +722,22 @@ describe("大文件导出流式解密", () => {
     assert.ok(failed.lines.some((line) => line.includes("仍在库里")));
   });
 
-  it("问题 13：直出文件名不含 .html，且从系统预览回到应用可关掉完成面板", () => {
+  it("问题 13：大文件直出不用 iframe，改顶层 a[download][_blank]，且可关掉完成面板", () => {
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
     const startFn = app.slice(
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function filesForHandoff")
     );
-    assert.match(startFn, /exportDownloadPath\(\s*sid\s*,\s*token\s*,\s*fileName\s*\)/);
+    assert.match(startFn, /openExportStreamHandoff\s*\(/);
+    assert.equal(/export-download-frame|createElement\(["']iframe["']\)/.test(startFn), false);
+    assert.match(app, /function openExportStreamHandoff/);
+    const handoffFn = extractTopLevelFunction(app, "openExportStreamHandoff");
+    assert.match(handoffFn, /exportDownloadPath\s*\(/);
+    assert.match(handoffFn, /export-download-link/);
+    assert.match(handoffFn, /target\s*=\s*["_']_blank["_']/);
+    assert.match(handoffFn, /\.download\s*=/);
+    assert.equal(/createElement\(["']iframe["']\)/.test(handoffFn), false);
     const pathWithExt = exportDownloadPath("sid1", "tok", "桃乃木香奈.mp4");
     assert.match(pathWithExt, /\/sid1\//);
     assert.match(pathWithExt, /\.mp4\?s=/);
@@ -745,9 +759,11 @@ describe("大文件导出流式解密", () => {
     const renderFn = extractTopLevelFunction(app, "renderExportStreamSheet");
     assert.match(renderFn, /onDismiss/);
     assert.match(renderFn, /endExportStreamSession\("dismiss"\)/);
+    assert.match(renderFn, /打开系统保存/);
+    assert.match(renderFn, /openExportStreamHandoff\s*\(/);
 
     const pending = exportStreamStatusLines({ state: "transferred", plainSize: 10, sentBytes: 10 });
-    assert.ok(pending.lines.some((line) => line.includes("系统预览") || line.includes("关掉预览")));
+    assert.ok(pending.lines.some((line) => line.includes("关掉") || line.includes("回到")));
     assert.ok(pending.lines.some((line) => line.includes("确定") && line.includes("资料库")));
   });
 

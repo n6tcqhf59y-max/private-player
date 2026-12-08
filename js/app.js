@@ -1792,6 +1792,7 @@ function clearExportStreamTimers() {
 function releaseExportStreamTransport() {
   clearExportStreamTimers();
   releaseExportWakeLock();
+  // 旧版用隐藏 iframe 承接下载；现改为顶层 a[download][_blank]，不再保留 frame。
   const frame = state.exportStreamFrame;
   state.exportStreamFrame = null;
   if (frame) {
@@ -1801,6 +1802,26 @@ function releaseExportStreamTransport() {
       /* 忽略 */
     }
   }
+}
+
+/**
+ * 大文件直出交接：顶层 <a download target="_blank">，避免 hidden iframe 在 iOS PWA
+ * 弹出无关闭控件的系统预览（用户只能划掉后台）。新页/Safari 有关闭路径，存完可回 gitbb。
+ * SW 仍向主窗口核对 token / 拉明文；新窗口只消费下载响应。
+ */
+function openExportStreamHandoff(sess = state.exportStream) {
+  if (!sess?.sid || !sess?.token) return;
+  const url = new URL(exportDownloadPath(sess.sid, sess.token, sess.fileName), location.href);
+  const link = document.createElement("a");
+  link.href = url.pathname + url.search;
+  link.download = sess.fileName || "export.bin";
+  link.target = "_blank";
+  link.rel = "noopener";
+  link.className = "export-download-link";
+  document.body.append(link);
+  link.click();
+  link.remove();
+  state.exportStreamFrame = null;
 }
 
 /** 从系统预览/后台回到前台时，把完成态面板再亮出来，避免只能划掉后台。 */
@@ -1890,13 +1911,21 @@ function renderExportStreamSheet() {
     });
   } else {
     actions.push({
+      label: "打开系统保存",
+      className: "btn-primary",
+      keepOpen: true,
+      onClick: () => {
+        openExportStreamHandoff(sess);
+      },
+    });
+    actions.push({
       label: "取消保存",
       className: "btn-ghost",
       onClick: () => cancelExportStream("user-cancel"),
     });
     actions.push({
       label: "知道了",
-      className: "btn-primary",
+      className: "btn-ghost",
       keepOpen: true,
       onClick: () => {
         sess.sheetHidden = true;
@@ -2214,13 +2243,8 @@ async function startLargeExportStream(item) {
   if (!wakeLockOk) {
     /* 文案由 exportStreamStatusLines 处理 */
   }
-  const url = new URL(exportDownloadPath(sid, token, fileName), location.href);
-  const frame = document.createElement("iframe");
-  frame.hidden = true;
-  frame.className = "export-download-frame";
-  frame.src = url.pathname + url.search;
-  document.body.append(frame);
-  state.exportStreamFrame = frame;
+  // 不用 hidden iframe：iOS PWA 会盖住应用且无叉/完成。改顶层 a[download][_blank]。
+  openExportStreamHandoff(state.exportStream);
   state.exportStreamTimers = {
     start: setTimeout(() => {
       if (!state.exportStream || state.exportStream.sid !== sid) return;
