@@ -102,12 +102,12 @@ export function largeSavePreparingLines(size) {
   ];
 }
 
-/** 点「保存到系统」之前的说明：将改为下载，库里原文件仍会保留。不要写成已经下载完。 */
+/** 点「保存到系统」之前的说明：大文件走本机下载；下载完成（已交给系统）后会从库里移除，未完成不删。 */
 export const EXPORT_LARGE_KEEP_NOTE =
-  "文件较大，点保存后将开始本机下载（不经过系统分享）。请等待下载完成；软件里的原文件仍会保留。";
+  "文件较大，点保存后将开始本机下载（不经过系统分享）。请等待下载完成；下载完成后会从 gitbb 移除这条加密视频，未完成则不会移除。";
 
 /**
- * 「请点保存」及同类导出说明：大文件走本机下载并保留副本，小文件仍用移除说明。
+ * 「请点保存」及同类导出说明：大文件走本机下载，完成后从库里移除；小文件仍用分享后移除说明。
  * 混选时两句都给出，以免小文件仍走 Web Share 时丢掉原移除说明。
  */
 export function exportSavePanelNote(items) {
@@ -135,11 +135,12 @@ export function shouldShareExportFiles(files) {
 }
 
 /**
- * 大文件本机下载无法确认是否存成功，不得删除库里的加密副本。
+ * 大文件直出：只有 SW 报 end complete（页面进入 transferred）才删除库里的加密副本。
+ * 取消、失败、中断、锁定、超时等不删。
  * 小文件 Web Share（含取消）以及小文件 download-triggered 仍按原规则删除。
  */
 export function shouldDeleteEncryptedCopyAfterHandoff({ largeDownload = false, outcome } = {}) {
-  if (largeDownload) return false;
+  if (largeDownload) return outcome === "complete" || outcome === "transferred";
   return PRESENTED.has(outcome);
 }
 
@@ -629,7 +630,13 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
     lines.push("传输好像停住了。");
   } else if (state === "transferred") {
     lines.push(`已全部交给系统（${formatBytesSafe(total)}）。`);
-    lines.push("请在系统提示或「文件」›下载项里确认。软件里的原视频仍保留，确认无误后你可以自行删除。");
+    if (session?.libraryRemoved) {
+      lines.push("请在系统提示或「文件」›下载项里确认。这条加密视频已从 gitbb 移除。");
+    } else if (session?.libraryRemoveFailed) {
+      lines.push("请在系统提示或「文件」›下载项里确认。没能从 gitbb 移除这条加密视频，它仍在库里。");
+    } else {
+      lines.push("请在系统提示或「文件」›下载项里确认。下载完成后会从 gitbb 移除这条加密视频。");
+    }
   } else if (state === "interrupted" || state === "failed" || state === "cancelled") {
     lines.push(exportFailText(session?.failReason));
   } else {
