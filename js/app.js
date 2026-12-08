@@ -114,6 +114,7 @@ import {
   exportStreamStatusLines,
   exportFailText,
   isExportStreamTerminal,
+  isShareActivationError,
   syntheticPlainBytes,
   randomToken16,
   shouldShareExportFiles,
@@ -212,7 +213,10 @@ function canAutoLock() {
   const stream = state.exportStream;
   const streamActive = Boolean(
     stream &&
-      (stream.state === "starting" || stream.state === "streaming" || stream.state === "stalled")
+      (stream.state === "starting" ||
+        stream.state === "streaming" ||
+        stream.state === "stalled" ||
+        stream.state === "ready")
   );
   if (
     shouldSuppressAutoLock({
@@ -1875,7 +1879,19 @@ function renderExportStreamSheet() {
     wrap.append(barWrap);
   }
   const actions = [];
-  if (sess.state === "stalled") {
+  if (sess.state === "ready") {
+    actions.push({
+      label: "保存到文件",
+      className: "btn-primary",
+      keepOpen: true,
+      onClick: () => confirmLargeExportShare(),
+    });
+    actions.push({
+      label: "取消",
+      className: "btn-ghost",
+      onClick: () => cancelExportStream("user-cancel"),
+    });
+  } else if (sess.state === "stalled") {
     actions.push({
       label: "重试",
       className: "btn-primary",
@@ -1930,6 +1946,57 @@ function renderExportStreamSheet() {
       : null,
     actions,
   });
+}
+
+async function finishLargeExportShareSuccess(sess) {
+  if (!sess) return;
+  const sid = sess.sid;
+  sess.saveConfirmed = true;
+  applyExportStreamEvent({
+    type: "end",
+    outcome: "complete",
+    sent: sess.plainSize,
+    at: Date.now(),
+  });
+  releaseExportStreamTransport();
+  await removeTransferredLargeExport(state.exportStream || sess);
+  if (state.exportStream && state.exportStream.sid === sid) {
+    state.exportStream.sheetHidden = false;
+  }
+  bumpActivity();
+  renderExportStreamSheet();
+}
+
+async function confirmLargeExportShare() {
+  const sess = state.exportStream;
+  if (!sess || sess.state !== "ready" || !sess.tempPlainId) return;
+  const sid = sess.sid;
+  try {
+    await openExportStreamHandoff(sess);
+  } catch (err) {
+    if (!state.exportStream || state.exportStream.sid !== sid) return;
+    if (err?.name === "AbortError") {
+      // 系统分享已弹出但用户取消：文件保留，仍可再点保存。
+      renderExportStreamSheet();
+      return;
+    }
+    if (isShareActivationError(err)) {
+      toast("请再点一次「保存到文件」");
+      renderExportStreamSheet();
+      return;
+    }
+    const code = err?.code === "NO_SHARE" ? "no-share" : err?.code === "NO_TEMP" ? "enc-missing" : "no-share";
+    const temp = state.exportStream.tempPlainId;
+    state.exportStream.tempPlainId = null;
+    if (temp) deleteExportPlain(temp).catch(() => {});
+    applyExportStreamEvent({ type: "fail", failReason: code, at: Date.now() });
+    state.exportStream.sheetHidden = false;
+    releaseExportStreamTransport();
+    renderExportStreamSheet();
+    return;
+  }
+  if (!state.exportStream || state.exportStream.sid !== sid) return;
+  await finishLargeExportShareSuccess(state.exportStream);
 }
 
 async function cancelExportStream(reason = "user-cancel") {
@@ -2294,24 +2361,48 @@ async function startLargeExportStream(item) {
       return;
     }
 
-    // 解密完成：立刻打开系统分享（存储到文件），不经过会卡死的下载预览。
+    // 解密完成：先尽量自动打开系统分享；iOS 长任务后常因用户激活过期失败，
+    // 那时进入 ready，保留暂存，让用户点「保存到文件」再 share（不要误报传输中断）。
     applyExportStreamEvent({ type: "started", at: Date.now() });
+    applyExportStreamEvent({
+      type: "progress",
+      sent: header.originalSize,
+      at: Date.now(),
+    });
     if (!state.exportStream.sheetHidden) renderExportStreamSheet();
     try {
       await openExportStreamHandoff(state.exportStream);
     } catch (err) {
       if (!state.exportStream || state.exportStream.sid !== sid) return;
-      const temp = state.exportStream.tempPlainId;
-      state.exportStream.tempPlainId = null;
-      if (temp) deleteExportPlain(temp).catch(() => {});
       if (err?.name === "AbortError") {
+        const temp = state.exportStream.tempPlainId;
+        state.exportStream.tempPlainId = null;
+        if (temp) deleteExportPlain(temp).catch(() => {});
         applyExportStreamEvent({ type: "cancel", failReason: "user-cancel", at: Date.now() });
         state.exportStream.sheetHidden = false;
         releaseExportStreamTransport();
         renderExportStreamSheet();
         return;
       }
-      const code = err?.code === "NO_SHARE" ? "no-share" : err?.code === "NO_TEMP" ? "enc-missing" : "sw-gone";
+      if (isShareActivationError(err)) {
+        // 激活过期：不删暂存、不标传输中断，改成一点即分享。
+        applyExportStreamEvent({
+          type: "ready",
+          sent: header.originalSize,
+          at: Date.now(),
+        });
+        state.exportStream.sheetHidden = false;
+        if (state.exportStreamTimers?.stall) {
+          clearInterval(state.exportStreamTimers.stall);
+          state.exportStreamTimers.stall = null;
+        }
+        renderExportStreamSheet();
+        return;
+      }
+      const temp = state.exportStream.tempPlainId;
+      state.exportStream.tempPlainId = null;
+      if (temp) deleteExportPlain(temp).catch(() => {});
+      const code = err?.code === "NO_SHARE" ? "no-share" : err?.code === "NO_TEMP" ? "enc-missing" : "no-share";
       applyExportStreamEvent({ type: "fail", failReason: code, at: Date.now() });
       state.exportStream.sheetHidden = false;
       releaseExportStreamTransport();
@@ -2320,19 +2411,8 @@ async function startLargeExportStream(item) {
     }
 
     if (!state.exportStream || state.exportStream.sid !== sid) return;
-    // 分享成功 = 已保存信号（share-resolved）；立刻整笔删库。取消不会走到这里。
-    state.exportStream.saveConfirmed = true;
-    applyExportStreamEvent({
-      type: "end",
-      outcome: "complete",
-      sent: header.originalSize,
-      at: Date.now(),
-    });
-    releaseExportStreamTransport();
-    await removeTransferredLargeExport(state.exportStream);
-    if (state.exportStream) state.exportStream.sheetHidden = false;
-    bumpActivity();
-    renderExportStreamSheet();
+    // 自动分享成功 = 已保存信号；立刻整笔删库。
+    await finishLargeExportShareSuccess(state.exportStream);
   } catch (err) {
     if (!state.exportStream || state.exportStream.sid !== sid) return;
     const temp = state.exportStream.tempPlainId;

@@ -688,8 +688,14 @@ describe("大文件导出流式解密", () => {
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function filesForHandoff")
     );
-    assert.match(startFn, /saveConfirmed\s*=\s*true/);
-    assert.match(startFn, /removeTransferredLargeExport\(state\.exportStream\)/);
+    assert.match(startFn, /finishLargeExportShareSuccess\(state\.exportStream\)/);
+    const finishAt = app.indexOf("async function finishLargeExportShareSuccess");
+    const confirmAt = app.indexOf("async function confirmLargeExportShare");
+    assert.ok(finishAt >= 0 && confirmAt > finishAt);
+    const finishShareFn = app.slice(finishAt, confirmAt);
+    assert.match(finishShareFn, /removeTransferredLargeExport/);
+    assert.match(finishShareFn, /saveConfirmed\s*=\s*true/);
+    assert.match(finishShareFn, /share-resolved|outcome:\s*"complete"/);
     assert.match(startFn, /AbortError/);
 
     const renderFn = extractTopLevelFunction(app, "renderExportStreamSheet");
@@ -744,7 +750,7 @@ describe("大文件导出流式解密", () => {
     assert.ok(failed.lines.some((line) => line.includes("仍在库里")));
   });
 
-  it("问题 13：大文件解密后走 Web Share「存储到文件」，不用 iframe/_blank 下载预览", () => {
+  it("问题 13：大文件解密后走 Web Share「存储到文件」，激活过期不误报中断", () => {
     const app = readRoot("js/app.js");
     const startFn = app.slice(
       app.indexOf("async function startLargeExportStream"),
@@ -753,9 +759,19 @@ describe("大文件导出流式解密", () => {
     assert.match(startFn, /writeExportPlain/);
     assert.match(startFn, /decryptPvidToWritable/);
     assert.match(startFn, /openExportStreamHandoff\s*\(/);
+    assert.match(startFn, /isShareActivationError/);
+    assert.match(startFn, /type:\s*"ready"/);
     assert.equal(/export-download-frame|createElement\(["']iframe["']\)/.test(startFn), false);
     assert.equal(/target\s*=\s*["']_blank["']/.test(startFn), false);
+    // 激活过期不得再落到 sw-gone / 传输被中断。
+    // 激活分支进入 ready；解密失败外层 catch 仍可能有 sw-gone，二者不得混用。
+    const actIdx = startFn.indexOf("isShareActivationError");
+    const readyIdx = startFn.indexOf('type: "ready"', actIdx);
+    assert.ok(actIdx >= 0 && readyIdx > actIdx);
+    assert.equal(startFn.slice(actIdx, readyIdx + 80).includes("sw-gone"), false);
+    assert.equal(startFn.slice(actIdx, readyIdx + 80).includes("page-gone"), false);
     assert.match(app, /async function openExportStreamHandoff/);
+    assert.match(app, /async function confirmLargeExportShare/);
     const handoffFn = extractTopLevelFunction(app, "openExportStreamHandoff");
     assert.match(handoffFn, /readExportPlain/);
     assert.match(handoffFn, /navigator\.share/);
@@ -774,9 +790,26 @@ describe("大文件导出流式解密", () => {
 
     const renderFn = extractTopLevelFunction(app, "renderExportStreamSheet");
     assert.match(renderFn, /onDismiss/);
+    assert.match(renderFn, /保存到文件/);
+    assert.match(renderFn, /confirmLargeExportShare/);
     assert.equal(/打开系统保存/.test(renderFn), false);
     const starting = exportStreamStatusLines({ state: "starting", plainSize: 10, sentBytes: 0 });
     assert.ok(starting.lines.some((line) => line.includes("存储到文件") || line.includes("解密")));
+    const ready = exportStreamStatusLines({ state: "ready", plainSize: 10, sentBytes: 10 });
+    assert.equal(ready.title, "请保存到文件");
+    assert.ok(ready.lines.some((line) => line.includes("保存到文件")));
+    assert.ok(!ready.lines.some((line) => line.includes("传输被中断")));
+    let sess = {
+      state: "streaming",
+      plainSize: 10,
+      sentBytes: 4,
+      failReason: null,
+      lastProgressAt: 1,
+    };
+    sess = reduceExportStream(sess, { type: "ready", sent: 10, at: 2 });
+    assert.equal(sess.state, "ready");
+    assert.equal(sess.sentBytes, 10);
+    assert.equal(sess.failReason, null);
     const done = exportStreamStatusLines({
       state: "transferred",
       plainSize: 10,
@@ -784,8 +817,11 @@ describe("大文件导出流式解密", () => {
       libraryRemoved: true,
     });
     assert.ok(done.lines.some((line) => line.includes("确定") && line.includes("资料库")));
-  });
 
+    // canAutoLock 在 ready 等待点按时仍抑制闲置锁
+    const canFn = extractTopLevelFunction(app, "canAutoLock");
+    assert.match(canFn, /ready/);
+  });
   it("问题 15：大文件交接文案指向系统分享「存储到文件」（本轮顺带弱化预览/网盘依赖）", () => {
     assert.equal(exportLargeDownloadMime(), "application/octet-stream");
     assert.match(EXPORT_LARGE_SAVE_TO_FILES_HINT, /存储到文件/);

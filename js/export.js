@@ -109,7 +109,7 @@ export function largeSavePreparingLines(size) {
 
 /** 大文件：解密完成后打开系统分享，引导选「存储到文件」。 */
 export const EXPORT_LARGE_SAVE_TO_FILES_HINT =
-  "解密完成后会打开系统分享，请选「存储到文件」。保存成功后会自动从 gitbb 移除；取消分享或未保存则不会移除。";
+  "解密完成后会打开系统分享；若未自动弹出，请点「保存到文件」。在系统分享里选「存储到文件」。保存成功后会自动从 gitbb 移除；取消分享或未保存则不会移除。";
 
 /** 点「保存到系统」之前的说明：大文件先本机解密再系统分享；仅保存成功才删库。 */
 export const EXPORT_LARGE_KEEP_NOTE =
@@ -448,7 +448,7 @@ export const EXPORT_FAIL_TEXT = {
   "disk-full": "请清理 iPhone 空间后重试。库内原件未改动。",
 };
 
-const STREAM_ACTIVE = new Set(["starting", "streaming", "stalled"]);
+const STREAM_ACTIVE = new Set(["starting", "streaming", "stalled", "ready"]);
 const STREAM_TERMINAL = new Set(["transferred", "failed", "cancelled", "interrupted"]);
 
 export function isExportStreamActive(state) {
@@ -559,6 +559,15 @@ export function reduceExportStream(session, event) {
       }
       return cur;
     }
+    case "ready":
+      if (cur.state === "starting" || cur.state === "streaming" || cur.state === "stalled" || cur.state === "ready") {
+        cur.state = "ready";
+        cur.failReason = null;
+        if (event.sent != null) cur.sentBytes = Math.max(cur.sentBytes, Number(event.sent) || 0);
+        else if (cur.plainSize) cur.sentBytes = Math.max(cur.sentBytes, Number(cur.plainSize) || 0);
+        cur.lastProgressAt = at;
+      }
+      return cur;
     case "stall-check":
       if (
         cur.state === "streaming" &&
@@ -640,7 +649,7 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
       const eta = formatExportEta(session.etaSec);
       lines.push(`解密中。预计还需${eta}（会随实际速度变化）。`);
     }
-    lines.push("解密完成后会自动打开系统分享，请选「存储到文件」。");
+    lines.push("解密完成后会打开系统分享；若未自动弹出，请点「保存到文件」。");
     lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
     if (!wakeLockOk) {
       lines.push("若常自动锁屏，可临时把系统自动锁定设为永不。");
@@ -648,6 +657,10 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
   } else if (state === "stalled") {
     lines.push(`正在解密 ${formatBytesSafe(sent)} / ${formatBytesSafe(total)}（${pct}%）`);
     lines.push("解密好像停住了。");
+  } else if (state === "ready") {
+    lines.push(`解密已完成（${formatBytesSafe(total)}）。`);
+    lines.push("请点「保存到文件」打开系统分享，再选「存储到文件」。");
+    lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
   } else if (state === "transferred") {
     lines.push(`解密与系统保存已完成（${formatBytesSafe(total)}）。`);
     if (session?.libraryRemoved) {
@@ -674,10 +687,17 @@ function exportStreamTitle(state) {
   if (state === "starting") return "正在交给系统保存";
   if (state === "streaming") return "正在交给系统保存";
   if (state === "stalled") return "传输好像停住了";
+  if (state === "ready") return "请保存到文件";
   if (state === "transferred") return "已交给系统";
   if (state === "cancelled") return "已取消";
   if (state === "failed" || state === "interrupted") return "保存未完成";
   return "正在准备保存";
+}
+
+/** Web Share 因用户激活过期/被拒（长异步后常见），不是传输中断。 */
+export function isShareActivationError(err) {
+  const name = err?.name || "";
+  return name === "NotAllowedError" || name === "InvalidStateError";
 }
 
 function formatBytesSafe(n) {
