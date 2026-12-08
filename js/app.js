@@ -1826,10 +1826,14 @@ function restoreExportStreamSheetIfNeeded() {
 }
 
 function endExportStreamSession(reason) {
+  const tempId = state.exportStream?.tempPlainId || null;
+  if (state.exportStream) state.exportStream.tempPlainId = null;
   releaseExportStreamTransport();
   if (state.exportStream) {
     state.exportStream = null;
   }
+  // 调用方若还要把明文留一会儿给系统读，会先把 tempPlainId 清空再结束会话。
+  if (tempId) deleteExportPlain(tempId).catch(() => {});
   if (reason) bumpActivity();
 }
 
@@ -1983,7 +1987,17 @@ async function retryExportStream() {
   const sess = state.exportStream;
   if (!sess?.item) return;
   const item = sess.item;
+  try {
+    sess.abortController?.abort?.();
+  } catch {
+    /* 忽略 */
+  }
+  const tempId = sess.tempPlainId;
   applyExportStreamEvent({ type: "retry", at: Date.now() });
+  if (tempId) {
+    sess.tempPlainId = null;
+    deleteExportPlain(tempId).catch(() => {});
+  }
   endExportStreamSession(null);
   await startLargeExportStream(item);
 }
@@ -2344,7 +2358,7 @@ async function startLargeExportStream(item) {
         await decryptPvidToWritable(state.dekKey, enc, writable, {
           signal: abortController?.signal,
           onProgress: (done, total) => {
-            if (!state.exportStream || state.exportStream.sid !== sid) return;
+            if (state.exportStream?.sid !== sid) return;
             const at = Date.now();
             if (!state.exportRateMeter) state.exportRateMeter = createRateMeter();
             const meter = state.exportRateMeter.update(done, at);
@@ -2367,7 +2381,10 @@ async function startLargeExportStream(item) {
       { fileName, mime, expectedBytes: header.originalSize }
     );
 
-    if (!state.exportStream || state.exportStream.sid !== sid) return;
+    if (!state.exportStream || state.exportStream.sid !== sid) {
+      await deleteExportPlain(tempId);
+      return;
+    }
     if (abortController?.signal?.aborted) {
       await cancelExportStream("user-cancel");
       return;
@@ -2376,7 +2393,10 @@ async function startLargeExportStream(item) {
     // 解密完成停在 ready。不要在这里 share：长任务之后没有用户激活，
     // 而且大视频的 Web Share 会杀页或打开网盘预览。等用户点「保存到文件」。
     const plainFile = await readExportPlain(tempId, { fileName });
-    if (!state.exportStream || state.exportStream.sid !== sid) return;
+    if (!state.exportStream || state.exportStream.sid !== sid) {
+      await deleteExportPlain(tempId);
+      return;
+    }
     if (!plainFile || plainFile.size !== header.originalSize) {
       const temp = state.exportStream.tempPlainId;
       state.exportStream.tempPlainId = null;
@@ -2398,7 +2418,10 @@ async function startLargeExportStream(item) {
       sent: header.originalSize,
       at: Date.now(),
     });
-    if (!state.exportStream || state.exportStream.sid !== sid) return;
+    if (!state.exportStream || state.exportStream.sid !== sid) {
+      await deleteExportPlain(tempId);
+      return;
+    }
     state.exportStream.plainFile = plainFile;
     state.exportStream.sheetHidden = false;
     state.exportStream.downloadStarted = false;
@@ -2409,7 +2432,10 @@ async function startLargeExportStream(item) {
     }
     renderExportStreamSheet();
   } catch (err) {
-    if (!state.exportStream || state.exportStream.sid !== sid) return;
+    if (!state.exportStream || state.exportStream.sid !== sid) {
+      await deleteExportPlain(tempId);
+      return;
+    }
     const temp = state.exportStream.tempPlainId;
     state.exportStream.tempPlainId = null;
     if (temp) deleteExportPlain(temp).catch(() => {});

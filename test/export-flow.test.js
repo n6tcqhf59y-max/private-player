@@ -70,6 +70,7 @@ import {
   nextExportWindow,
   pvidChunkLayout,
 } from "../js/stream-play.js";
+import { exportPlainFallback, MEMORY_FALLBACK_MAX_BYTES, staleAppCacheNames } from "../js/storage.js";
 const root = new URL("..", import.meta.url);
 
 function readRoot(path) {
@@ -390,7 +391,7 @@ describe("大文件导出流式解密", () => {
     const blobBranch = saveFn.slice(saveFn.indexOf("if (!sess.plainFile)"));
     assert.equal(/createElement\(\s*["']iframe["']\s*\)/.test(blobBranch), false);
     assert.match(sw, /export-download/);
-    assert.match(sw, /gitbb-v23/);
+    assert.match(sw, /gitbb-v24/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     const namedPath = exportDownloadPath("tmp", "tok", "假期.mp4");
     assert.match(namedPath, /export-download\/tmp\//);
@@ -583,7 +584,7 @@ describe("大文件导出流式解密", () => {
 
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v23/);
+    assert.match(sw, /gitbb-v24/);
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
     assert.match(app, /startLargeExportStream/);
@@ -646,7 +647,7 @@ describe("大文件导出流式解密", () => {
 
   it("SW waitUntil 等待流结束，abort 发送 end cancelled", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v23/);
+    assert.match(sw, /gitbb-v24/);
     const exportFn = sw.slice(
       sw.indexOf("async function handleExportDownload"),
       sw.indexOf('self.addEventListener("message"')
@@ -1021,6 +1022,55 @@ describe("大文件导出流式解密", () => {
 
 });
 
+describe("导出暂存不要留下明文副本", () => {
+  it("取消或失败时不把同一份明文再写进内存库", () => {
+    assert.equal(exportPlainFallback({ name: "AbortError" }, 32), "throw");
+    assert.equal(exportPlainFallback({ name: "QuotaExceededError", message: "" }, 32), "throw");
+    assert.equal(exportPlainFallback({ name: "Error", message: "quota" }, 32), "throw");
+    assert.equal(exportPlainFallback({ name: "Error", message: "disk" }, MEMORY_FALLBACK_MAX_BYTES + 1), "throw");
+    assert.equal(exportPlainFallback({ name: "Error", message: "disk" }, 32), "memory");
+    const storage = readRoot("js/storage.js");
+    const writeFn = storage.slice(storage.indexOf("async function opfsWriteExport"), storage.indexOf("async function opfsReadExport"));
+    assert.match(writeFn, /writable\.abort/);
+    const plainFn = storage.slice(storage.indexOf("export async function writeExportPlain"), storage.indexOf("export async function readExportPlain"));
+    assert.match(plainFn, /exportPlainFallback/);
+    const sweep = storage.slice(storage.indexOf("export async function sweepLegacyExports"), storage.indexOf("export async function loadDiag"));
+    assert.match(sweep, /staleAppCacheNames/);
+    assert.equal(/deleteEncryptedVideo|videos/.test(sweep), false);
+  });
+
+  it("旧的程序缓存可以删，最新一份和无关缓存留下", () => {
+    assert.deepEqual(staleAppCacheNames(["gitbb-v21", "gitbb-v24", "videos", "other"]), ["gitbb-v21"]);
+    assert.deepEqual(staleAppCacheNames(["gitbb-v24"]), []);
+    assert.deepEqual(staleAppCacheNames(["gitbb-v9", "gitbb-v10"]), ["gitbb-v9"]);
+    assert.deepEqual(staleAppCacheNames([]), []);
+  });
+
+  it("会话被换掉、重试或结束时删掉明文暂存，不删库里的加密视频", () => {
+    const app = readRoot("js/app.js");
+    const startFn = app.slice(
+      app.indexOf("async function startLargeExportStream"),
+      app.indexOf("async function filesForHandoff")
+    );
+    const writeAt = startFn.indexOf("await writeExportPlain");
+    assert.ok(writeAt > 0);
+    const after = startFn.slice(writeAt);
+    const mismatches = [...after.matchAll(/if \(!state\.exportStream \|\| state\.exportStream\.sid !== sid\)/g)];
+    assert.ok(mismatches.length >= 3);
+    for (const hit of mismatches) {
+      const window = after.slice(hit.index, hit.index + 160);
+      assert.match(window, /deleteExportPlain\(tempId\)/);
+    }
+    const endFn = extractTopLevelFunction(app, "endExportStreamSession");
+    assert.match(endFn, /deleteExportPlain/);
+    assert.equal(/deleteEncryptedVideo/.test(endFn), false);
+    const retryFn = extractTopLevelFunction(app, "retryExportStream");
+    assert.match(retryFn, /\.abort\?\.\(/);
+    assert.match(retryFn, /deleteExportPlain/);
+    assert.equal(/deleteEncryptedVideo|performDelete/.test(retryFn), false);
+  });
+});
+
 describe("导出流程", () => {
   it("分享面板打开或下载触发后立刻移除一次，不再询问是否保存成功", () => {
     for (const handoff of ["share-resolved", "share-aborted", "download-triggered"]) {
@@ -1213,7 +1263,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v23/);
+    assert.match(sw, /gitbb-v24/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);

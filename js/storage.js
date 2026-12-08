@@ -299,16 +299,31 @@ async function opfsExportDir(tempId, create = true) {
 async function opfsWriteExport(tempId, fileName, source) {
   const dir = await opfsExportDir(tempId, true);
   const fh = await dir.getFileHandle(fileName, { create: true });
-  const writable = await fh.createWritable();
+  const writable = await fh.createWritable({ keepExistingData: false });
   try {
     if (typeof source === "function") {
       await source(writable);
     } else {
       await writable.write(source);
     }
-  } finally {
     await writable.close();
+  } catch (err) {
+    // close() 会把写到一半的明文提交下来。失败或取消时丢掉这份，不留第二份。
+    try {
+      if (typeof writable.abort === "function") await writable.abort();
+    } catch {
+      /* 已经结束就不再提交半份明文 */
+    }
+    throw err;
   }
+}
+
+/** 导出暂存写失败后：throw 表示不要再复制一份到内存库。 */
+export function exportPlainFallback(err, hintBytes) {
+  if (!err || err.name === "AbortError") return "throw";
+  if (isQuotaError(err)) return "throw";
+  if (hintBytes != null && Number(hintBytes) > MEMORY_FALLBACK_MAX_BYTES) return "throw";
+  return "memory";
 }
 
 async function opfsReadExport(tempId, fileName) {
@@ -349,9 +364,12 @@ export async function writeExportPlain(tempId, source, options = {}) {
       } catch {
         /* 忽略不完整文件 */
       }
-      if (isQuotaError(err)) throw new StorageError("存储空间不足。", "QUOTA");
-      if (hint != null && hint > MEMORY_FALLBACK_MAX_BYTES) {
-        throw new StorageError("无法写入导出暂存。", "NO_OPFS");
+      if (exportPlainFallback(err, hint) === "throw") {
+        if (isQuotaError(err)) throw new StorageError("存储空间不足。", "QUOTA");
+        if (hint != null && hint > MEMORY_FALLBACK_MAX_BYTES) {
+          throw new StorageError("无法写入导出暂存。", "NO_OPFS");
+        }
+        throw err;
       }
     }
   } else if (hint != null && hint > MEMORY_FALLBACK_MAX_BYTES) {
@@ -472,6 +490,23 @@ export async function quotaFree() {
   };
 }
 
+/** 只丢掉更旧的程序缓存。不删最新一份，也不把名字不像 gitbb-vN 的缓存算进去。 */
+export function staleAppCacheNames(names) {
+  const list = Array.isArray(names) ? names.map((name) => String(name)) : [];
+  const versions = list.filter((name) => /^gitbb-v\d+$/.test(name));
+  if (versions.length <= 1) return [];
+  let best = versions[0];
+  let bestN = Number(best.slice("gitbb-v".length));
+  for (const name of versions) {
+    const n = Number(name.slice("gitbb-v".length));
+    if (n > bestN) {
+      best = name;
+      bestN = n;
+    }
+  }
+  return versions.filter((name) => name !== best);
+}
+
 /** 启动时清掉旧版大文件导出遗留的 OPFS exports/* 与 IDB export-plain:*。 */
 export async function sweepLegacyExports() {
   let removed = 0;
@@ -516,6 +551,17 @@ export async function sweepLegacyExports() {
     }
   } catch {
     /* IDB 清扫失败不阻断 */
+  }
+  if (typeof caches !== "undefined" && caches?.keys && caches?.delete) {
+    try {
+      const names = await caches.keys();
+      for (const name of staleAppCacheNames(names)) {
+        await caches.delete(name);
+        removed += 1;
+      }
+    } catch {
+      /* 缓存清扫失败不阻断 */
+    }
   }
   return removed;
 }
