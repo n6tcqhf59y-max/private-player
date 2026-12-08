@@ -41,6 +41,8 @@ import {
   EXPORT_SHARE_MAX_BYTES,
   EXPORT_LARGE_DOWNLOAD_NOTE,
   EXPORT_LARGE_KEEP_NOTE,
+  EXPORT_LARGE_SAVE_TO_FILES_HINT,
+  exportLargeDownloadMime,
   EXPORT_STREAM_TEMP_KEEP_MS,
   EXPORT_WINDOW_BYTES,
   EXPORT_QUEUE_WINDOWS,
@@ -727,6 +729,32 @@ describe("大文件导出流式解密", () => {
     const pending = exportStreamStatusLines({ state: "transferred", plainSize: 10, sentBytes: 10 });
     assert.ok(pending.lines.some((line) => line.includes("系统预览") || line.includes("关掉预览")));
     assert.ok(pending.lines.some((line) => line.includes("确定") && line.includes("资料库")));
+  });
+
+  it("问题 15：大文件直出尽量走存储到文件，并说清系统预览步骤", () => {
+    assert.equal(exportLargeDownloadMime(), "application/octet-stream");
+    assert.match(EXPORT_LARGE_SAVE_TO_FILES_HINT, /存储到文件/);
+    assert.match(EXPORT_LARGE_SAVE_TO_FILES_HINT, /更多/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /存储到文件/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /百度网盘|某某应用/);
+
+    const app = readRoot("js/app.js");
+    const startFn = app.slice(
+      app.indexOf("async function startLargeExportStream"),
+      app.indexOf("async function filesForHandoff")
+    );
+    assert.match(startFn, /exportLargeDownloadMime\s*\(/);
+    assert.match(startFn, /nameMime/);
+
+    const starting = exportStreamStatusLines({ state: "starting", plainSize: 10, sentBytes: 0 }, { wakeLockOk: true });
+    assert.ok(starting.lines.some((line) => line.includes("存储到文件")));
+    const streaming = exportStreamStatusLines(
+      { state: "streaming", plainSize: 10, sentBytes: 4, etaSec: 12 },
+      { wakeLockOk: true }
+    );
+    assert.ok(streaming.lines.some((line) => line.includes("存储到文件")));
+    const transferred = exportStreamStatusLines({ state: "transferred", plainSize: 10, sentBytes: 10 });
+    assert.ok(transferred.lines.some((line) => line.includes("更多") || line.includes("存储到文件")));
   });
 
   it("decryptPvidBlob 在读数据前拒绝过大文件", async () => {

@@ -120,6 +120,8 @@ import {
   shouldDeleteEncryptedCopyAfterHandoff,
   exportSavePanelNote,
   exportDownloadPath,
+  exportLargeDownloadMime,
+  EXPORT_LARGE_SAVE_TO_FILES_HINT,
   EXPORT_DONE_LABEL,
   chooseExportBundle,
   exportFlowFinished,
@@ -1297,7 +1299,7 @@ function plainExportWarningBody(items) {
   if (allLargeExportItems(list)) {
     const big = document.createElement("p");
     big.textContent =
-      "将直接保存，不会先在手机上生成一份明文副本。下载完成并回到本应用后，点「确定」才会从 gitbb 移除这条加密视频；取消、失败或未点确定都不会移除。请保持屏幕常亮并留在本应用。";
+      "将直接保存，不会先在手机上生成一份明文副本。请优先选「存储到文件」；若系统弹出预览或「在某某应用中打开」（例如百度网盘），点「更多…」再选「存储到文件」。下载完成并回到本应用后，点「确定」才会从 gitbb 移除这条加密视频；取消、失败或未点确定都不会移除。请保持屏幕常亮并留在本应用。";
     wrap.append(big);
     const needSpace = list.some((item) => (Number(item.size) || 0) >= 1024 * 1024 * 1024);
     if (needSpace) {
@@ -2168,8 +2170,10 @@ async function startLargeExportStream(item) {
     return;
   }
   const { enc, header } = pre;
-  const mime = exportContentType(item.name, item.mime);
-  const fileName = exportFileName(item.name, mime);
+  const nameMime = exportContentType(item.name, item.mime);
+  const fileName = exportFileName(item.name, nameMime);
+  // 直出用 octet-stream，降低 iOS 按视频类型弹出 Quick Look /「在百度网盘打开」的概率；文件名仍带原扩展名。
+  const mime = exportLargeDownloadMime();
   const sid = randomToken16();
   const token = randomToken16();
   const wakeLockOk = await tryExportWakeLock();
