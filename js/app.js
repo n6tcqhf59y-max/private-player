@@ -412,6 +412,8 @@ function playbackFlags(now = Date.now()) {
 
 function armIdleTimer() {
   clearIdleTimer();
+  // 大文件直出进行中必须抑制闲置锁定；canAutoLock 已有判断，此前未接入会在约 10 分钟后 lock → 回密码页。
+  if (!canAutoLock()) return;
   const now = Date.now();
   const flags = playbackFlags(now);
   if (!shouldArmIdleLock(flags)) return;
@@ -421,6 +423,11 @@ function armIdleTimer() {
   }
   const remain = remainingIdleMs(state.lastActivityAt, now);
   state.idleTimer = setTimeout(() => {
+    // 定时器可能在导出开始前就已排队；触发时再看一次 canAutoLock。
+    if (!canAutoLock()) {
+      armIdleTimer();
+      return;
+    }
     if (shouldLockForIdle(playbackFlags(Date.now()))) lock("闲置超时");
   }, remain);
 }
@@ -2023,6 +2030,8 @@ function onExportProgressMessage(event) {
     rateBps: meter.rateBps,
     etaSec,
   });
+  // 进度前进时清掉可能残留的闲置计时，避免「到 100% 前后」误锁回密码页。
+  armIdleTimer();
   if (!sess.sheetHidden) renderExportStreamSheet();
 }
 
@@ -2042,6 +2051,8 @@ function onExportEndMessage(event) {
   renderExportStreamSheet();
   if (isExportStreamTerminal(state.exportStream?.state)) {
     releaseExportStreamTransport();
+    // 传输结束后恢复正常闲置锁定（方案：完成后空闲 10 分钟应可锁定）。
+    bumpActivity();
   }
 }
 
@@ -2141,6 +2152,8 @@ async function startLargeExportStream(item) {
     sheetHidden: false,
   };
   applyExportStreamEvent({ type: "start", at: Date.now() });
+  // preflight 的 endBusy 可能已启动闲置计时；进入 starting 后立刻清掉。
+  armIdleTimer();
   renderExportStreamSheet();
   if ((Number(header.originalSize) || 0) >= 1024 * 1024 * 1024) {
     /* 空间提示已在警告弹层写过；这里只保证状态文案里有常亮提示 */
