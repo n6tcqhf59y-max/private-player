@@ -28,7 +28,7 @@ import {
   cleanupDoneText,
   cleanupStatusText,
 } from "./storage-cleanup.js";
-import { formatStorageReport } from "./storage-report.js";
+import { storageReportDetail, storageReportSummary } from "./storage-report.js";
 import {
   kvGet,
   kvSet,
@@ -3999,17 +3999,25 @@ async function showStorageReport() {
     return true;
   }
   hideProgress();
+  const summary = storageReportSummary(snapshot, formatBytes);
+  const wrap = document.createElement("div");
+  wrap.className = "storage-report";
+  for (const line of summary) {
+    const p = document.createElement("p");
+    p.className = "storage-report-summary";
+    p.textContent = line;
+    wrap.append(p);
+  }
   const pre = document.createElement("pre");
-  pre.textContent = formatStorageReport(snapshot, formatBytes);
-  pre.style.whiteSpace = "pre-wrap";
-  pre.style.overflowWrap = "anywhere";
-  pre.style.margin = "0 0 16px";
-  pre.style.font = "inherit";
-  pre.style.fontSize = "13px";
-  pre.style.lineHeight = "1.45";
+  pre.className = "storage-report-detail";
+  pre.tabIndex = 0;
+  pre.setAttribute("role", "region");
+  pre.setAttribute("aria-label", "逐项占用");
+  pre.textContent = storageReportDetail(snapshot, formatBytes);
+  wrap.append(pre);
   openSheet({
     title: "本机存储核对",
-    body: pre,
+    body: wrap,
     actions: [
       {
         label: "知道了",

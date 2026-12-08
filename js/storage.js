@@ -832,19 +832,28 @@ async function eachStoreEntry(db, storeName, visit) {
   });
 }
 
-async function responseBodyBytes(response) {
+async function responseBodyBytes(response, onProgress) {
+  if (!response) return { bytes: 0, note: "" };
+  if (response.type === "opaque" || response.type === "opaqueredirect") {
+    return { bytes: null, note: "不透明，读不到字节" };
+  }
   const header = response?.headers?.get?.("content-length");
   if (header != null && header !== "" && Number.isFinite(Number(header)) && Number(header) >= 0) {
-    return Number(header);
+    return { bytes: Number(header), note: "" };
   }
   if (response?.body?.getReader) {
     const reader = response.body.getReader();
     let bytes = 0;
+    let reported = 0;
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         bytes += value?.byteLength || 0;
+        if (onProgress && bytes - reported >= 32 * 1024 * 1024) {
+          reported = bytes;
+          onProgress(bytes);
+        }
       }
     } finally {
       try {
@@ -853,13 +862,63 @@ async function responseBodyBytes(response) {
         /* 已经放开 */
       }
     }
-    return bytes;
+    return { bytes, note: "数过正文" };
   }
   if (typeof response?.blob === "function") {
     const blob = await response.blob();
-    return Number(blob?.size) || 0;
+    return { bytes: Number(blob?.size) || 0, note: "" };
   }
-  return 0;
+  return { bytes: null, note: "读不到正文长度" };
+}
+
+function numericUsageDetails(details) {
+  if (!details || typeof details !== "object") return null;
+  const out = {};
+  for (const [key, value] of Object.entries(details)) {
+    if (Number.isFinite(Number(value))) out[key] = Number(value);
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function queryWebkitStorage(storage) {
+  return new Promise((resolve) => {
+    if (!storage || typeof storage.queryUsageAndQuota !== "function") {
+      resolve(null);
+      return;
+    }
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    try {
+      storage.queryUsageAndQuota(
+        (usage, quota) =>
+          finish({
+            usage: Number.isFinite(Number(usage)) ? Number(usage) : null,
+            quota: Number.isFinite(Number(quota)) ? Number(quota) : null,
+          }),
+        () => finish(null)
+      );
+    } catch {
+      finish(null);
+    }
+    setTimeout(() => finish(null), 3000);
+  });
+}
+
+function webStorageBytes(storage) {
+  let bytes = 0;
+  let keys = 0;
+  for (let i = 0; i < storage.length; i += 1) {
+    const key = storage.key(i);
+    const value = storage.getItem(key);
+    bytes += new TextEncoder().encode(String(key ?? "")).byteLength;
+    bytes += new TextEncoder().encode(String(value ?? "")).byteLength;
+    keys += 1;
+  }
+  return { bytes, keys };
 }
 
 /** 只读测量。不删除 OPFS、IndexedDB 或 Cache Storage。 */
@@ -963,15 +1022,21 @@ export async function measureSiteStorage(onStatus) {
         say(`正在列出缓存 ${name}`);
         const cache = await globalThis.caches.open(name);
         const requests = await cache.keys();
+        if (!requests.length) {
+          caches.push({ cache: name, url: "", bytes: 0, note: "没有条目" });
+          continue;
+        }
         for (const request of requests) {
           const url = typeof request === "string" ? request : request?.url || "";
           try {
             const response = await cache.match(request);
-            const bytes = response ? await responseBodyBytes(response) : 0;
-            caches.push({ cache: name, url, bytes });
+            const sized = response
+              ? await responseBodyBytes(response, (bytes) => say(`正在数 ${name} 的正文，已读 ${bytes} 字节`))
+              : { bytes: 0, note: "" };
+            caches.push({ cache: name, url, bytes: sized.bytes, note: sized.note || "" });
           } catch (err) {
             errors.push(`缓存 ${name} ${url}：${err?.message || err}`);
-            caches.push({ cache: name, url, bytes: 0 });
+            caches.push({ cache: name, url, bytes: null, note: "读不到" });
           }
         }
       }
@@ -984,15 +1049,76 @@ export async function measureSiteStorage(onStatus) {
 
   let usage = null;
   let quota = null;
+  let usageDetails = null;
   try {
-    const est = await storageEstimate();
+    const est = await navigator.storage?.estimate?.();
     if (est) {
-      usage = Number(est.usage) || 0;
-      quota = Number(est.quota) || 0;
+      usage = Number.isFinite(Number(est.usage)) ? Number(est.usage) : null;
+      quota = Number.isFinite(Number(est.quota)) ? Number(est.quota) : null;
+      usageDetails = numericUsageDetails(est.usageDetails);
     }
   } catch (err) {
     errors.push(`storage.estimate：${err?.message || err}`);
   }
-  return { usage, quota, opfs, opfsDirs, idb, caches, errors };
+
+  let localStorageBytes = null;
+  try {
+    if (typeof localStorage !== "undefined") localStorageBytes = webStorageBytes(localStorage);
+  } catch (err) {
+    errors.push(`localStorage：${err?.message || err}`);
+  }
+  let sessionStorageBytes = null;
+  try {
+    if (typeof sessionStorage !== "undefined") sessionStorageBytes = webStorageBytes(sessionStorage);
+  } catch (err) {
+    errors.push(`sessionStorage：${err?.message || err}`);
+  }
+  let cookie = null;
+  try {
+    if (typeof document !== "undefined") {
+      cookie = { bytes: new TextEncoder().encode(String(document.cookie || "")).byteLength };
+    }
+  } catch (err) {
+    errors.push(`Cookie：${err?.message || err}`);
+  }
+
+  const serviceWorkers = [];
+  try {
+    if (navigator.serviceWorker?.getRegistrations) {
+      say("正在列出服务线程");
+      const regs = await navigator.serviceWorker.getRegistrations();
+      for (const reg of regs || []) {
+        serviceWorkers.push({
+          scope: reg?.scope || "",
+          script: reg?.active?.scriptURL || reg?.waiting?.scriptURL || reg?.installing?.scriptURL || "",
+        });
+      }
+    } else {
+      errors.push("服务线程：列不出注册");
+    }
+  } catch (err) {
+    errors.push(`服务线程：${err?.message || err}`);
+  }
+
+  say("正在读 WebKit 存储占用");
+  const webkitTemporary = await queryWebkitStorage(navigator.webkitTemporaryStorage);
+  const webkitPersistent = await queryWebkitStorage(navigator.webkitPersistentStorage);
+
+  return {
+    usage,
+    quota,
+    usageDetails,
+    opfs,
+    opfsDirs,
+    idb,
+    caches,
+    localStorage: localStorageBytes,
+    sessionStorage: sessionStorageBytes,
+    cookie,
+    serviceWorkers,
+    webkitTemporary,
+    webkitPersistent,
+    errors,
+  };
 }
 

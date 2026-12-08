@@ -1,6 +1,6 @@
 /* 只缓存程序文件，绝不缓存用户文件。 */
 
-const CACHE = "gitbb-v28";
+const CACHE = "gitbb-v29";
 const ASSETS = [
   "./",
   "./index.html",
@@ -92,8 +92,7 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
-      const keys = await caches.keys();
-      await Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key)));
+      // 这一版只核对占用，激活时不删除旧缓存。
       await self.clients.claim();
     })()
   );

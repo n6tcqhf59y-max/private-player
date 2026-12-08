@@ -245,7 +245,7 @@ describe("随机打开与界面伪装", () => {
     for (const file of [html, manifest, app, readme]) {
       assert.equal(file.includes("私密播放器"), false);
     }
-    assert.match(sw, /gitbb-v28/);
+    assert.match(sw, /gitbb-v29/);
     assert.doesNotMatch(readRoot("js/recovery.js"), /MIN_ANSWER_LENGTH|MAX_ANSWER_LENGTH|答案太短|答案太长/);
     assert.doesNotMatch(html, /id="secret-answer"[\s\S]*?maxlength/);
     assert.doesNotMatch(html, /id="secret-answer2"[\s\S]*?maxlength/);

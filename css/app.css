@@ -644,6 +644,7 @@ button {
 .sheet {
   width: min(440px, calc(100% - 24px));
   max-height: min(78dvh, 640px);
+  min-height: 0;
   overflow: auto;
   -webkit-overflow-scrolling: touch;
   background: var(--bg-elevated);
@@ -663,6 +664,29 @@ button {
   color: var(--text-muted);
   font-size: 14px;
   overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.sheet p.storage-report-summary {
+  margin: 0 0 8px;
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+
+.storage-report-detail {
+  max-block-size: 30dvh;
+  margin: 4px 0 12px;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
 }
 
 .sheet .alert {
