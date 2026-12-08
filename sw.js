@@ -1,6 +1,6 @@
 /* 只缓存程序文件，绝不缓存用户文件。 */
 
-const CACHE = "gitbb-v31";
+const CACHE = "gitbb-v32";
 const ASSETS = [
   "./",
   "./index.html",
@@ -374,38 +374,22 @@ async function handleExportDownload(event, url) {
   const plainSize = Number(reply.plainSize) || 0;
   const fileName = reply.fileName || "export.bin";
   const mime = reply.mime || "application/octet-stream";
-  const range = parseExportRange(plainSize, event.request.headers.get("range"));
-  if (!range) {
-    return new Response(null, {
-      status: 416,
-      headers: {
-        "Content-Range": `bytes */${plainSize}`,
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "no-store",
-      },
-    });
-  }
-
-  const rangeStart = range.empty ? 0 : range.start;
-  const rangeEndInclusive = range.empty ? -1 : range.end;
-  const rangeEndExclusive = range.empty ? 0 : rangeEndInclusive + 1;
-  const contentLength = Math.max(0, rangeEndExclusive - rangeStart);
+  // iPhone 保存时常常先要一个很短的 Range。只返回那一段会让下载失败，或让页面以为已经传完。
+  // 导出始终交整份文件。
+  const rangeStart = 0;
+  const rangeEndExclusive = plainSize;
+  const contentLength = plainSize;
 
   const headers = {
     "Content-Type": mime,
     "Content-Length": String(contentLength),
     "Content-Disposition": contentDispositionAttachment(fileName),
-    "Accept-Ranges": "bytes",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
   };
-  const isPartial = Boolean(event.request.headers.get("range")) && !range.empty;
-  if (isPartial) {
-    headers["Content-Range"] = `bytes ${rangeStart}-${rangeEndInclusive}/${plainSize}`;
-  }
 
   if (event.request.method === "HEAD") {
-    return new Response(null, { status: isPartial ? 206 : 200, headers });
+    return new Response(null, { status: 200, headers });
   }
 
   let streamController = null;
@@ -505,6 +489,10 @@ async function handleExportDownload(event, url) {
             endNotify("complete");
           }
         } catch (err) {
+          if (record.aborting || err?.name === "AbortError") {
+            endNotify("cancelled");
+            return;
+          }
           activeExportStreams.delete(sid);
           try {
             controller.error(err);
@@ -524,7 +512,7 @@ async function handleExportDownload(event, url) {
 
   event.waitUntil(donePromise);
 
-  return new Response(stream, { status: isPartial ? 206 : 200, headers });
+  return new Response(stream, { status: 200, headers });
 }
 
 self.addEventListener("message", (event) => {

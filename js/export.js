@@ -471,6 +471,8 @@ export const EXPORT_STREAM_MIN_BYTES = EXPORT_SHARE_MAX_BYTES;
 export const EXPORT_WINDOW_BYTES = 4 * 1024 * 1024;
 export const EXPORT_QUEUE_WINDOWS = 2;
 export const EXPORT_START_TIMEOUT_MS = 30_000;
+/** iPhone 常会先取消框架里的那次请求，再由下载管理器重拉。这段时间里不要当成保存失败。 */
+export const EXPORT_HANDOFF_GRACE_MS = 4_000;
 export const EXPORT_PULL_TIMEOUT_MS = 600_000;
 export const EXPORT_PULL_RETRY = 2;
 export const EXPORT_STALL_MS = 45_000;
@@ -723,7 +725,7 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
     lines.push(`正在解密 ${formatBytesSafe(sent)} / ${formatBytesSafe(total)}（${pct}%）`);
     lines.push("解密好像停住了。");
   } else if (state === "ready" && session?.streamDownload && !session?.downloadStarted) {
-    lines.push("这个视频超过 4GB，不会先解密出整份明文，也不会用系统分享。");
+    lines.push("这个视频较大，不会先解密出整份明文，也不会用系统分享。");
     lines.push("请点「保存到文件」。下载开始后只解密正在读取的部分，再交给系统保存。");
     lines.push("下载真正开始之前取消，加密副本不会移除。");
   } else if (state === "ready") {

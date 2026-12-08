@@ -157,31 +157,31 @@
         <div class="settings-body">
           <div class="group">
             <h3>安全</h3>
-            <div class="row">
+            <div class="row" data-password-login>
               <label class="label" for="setting-autolock">自动锁定</label>
               <select id="setting-autolock">
                 <option value="600000">10 分钟无操作</option>
               </select>
             </div>
-            <button class="row" type="button" id="btn-change-pass">
+            <button class="row" type="button" id="btn-change-pass" data-password-login>
               <span class="label">更改六层路径</span>
               <span class="value">只重新包装密钥</span>
             </button>
-            <button class="row" type="button" id="btn-change-secret">
+            <button class="row" type="button" id="btn-change-secret" data-password-login>
               <span class="label">更改找回问题</span>
               <span class="value">答案不会明文保存</span>
             </button>
-            <button class="row" type="button" id="btn-enroll-face" hidden>
+            <button class="row" type="button" id="btn-enroll-face" hidden data-password-login>
               <span class="label">启用面容 ID</span>
               <span class="value">需系统支持 PRF</span>
             </button>
-            <button class="row" type="button" id="btn-remove-face" hidden>
+            <button class="row" type="button" id="btn-remove-face" hidden data-password-login>
               <span class="label">关闭面容 ID</span>
               <span class="value">仍可使用路径</span>
             </button>
-            <p class="row-note" id="face-note"></p>
+            <p class="row-note" id="face-note" data-password-login></p>
             <p class="row-note">
-              正在播放时不会因为闲置而锁定。暂停或停止后，10 分钟没有操作才会锁定。切到主屏幕也接着算这 10 分钟，不会一离开就锁定。系统分享打开时不会锁定。
+              打开应用不再询问路径。资料仍只留在这台设备上。
             </p>
           </div>
           <div class="group">
@@ -203,7 +203,7 @@
               <span class="value">未加密</span>
             </button>
             <p class="row-note">
-              导出的是未加密原视频，不再受播放器密码或面容保护。系统若能一次接收多个视频，只点一次「保存到系统…」。若不能，会提示因苹果系统限制，无法一次性导出完毕，请逐个确认导出，并显示当前这一个的解密进度。系统分享面板一旦打开，这次已经交给系统的文件会立刻从 gitbb 里移除，即使你在面板里取消也一样。点保存之前停止，还没分享的文件仍留在库里。文件经系统分享留在你自己的「文件」、相册或网盘，不会上传到开发者的服务器。网页应用不能直接写回原来的相册或文件夹。
+              导出的是未加密原视频，不再受播放器密码或面容保护。多个视频会逐个保存，每保存完一个再出现下一个。系统分享面板一旦打开，这次已经交给系统的文件会立刻从 gitbb 里移除，即使你在面板里取消也一样。点保存之前停止，还没分享的文件仍留在库里。文件留在你自己的「文件」、相册或网盘，不会上传到开发者的服务器。网页应用不能直接写回原来的相册或文件夹。
             </p>
           </div>
           <div class="group">
@@ -256,12 +256,11 @@
               <span class="value">gitbb · 只在这台设备上</span>
             </div>
             <p class="row-note">
-              无账号、无广告、无跟踪。所有程序文件都在本机。打开 gitbb 的是你选的六层路径。网页环境下面容
-              ID 只有在 Safari 真正提供 WebAuthn PRF 时才会启用。
+              无账号、无广告、无跟踪。所有程序文件都在本机。打开 gitbb 不再询问路径。
             </p>
           </div>
           <div class="lock-wrap">
-            <button class="btn btn-danger btn-block" type="button" id="btn-lock-now">立即锁定</button>
+            <button class="btn btn-danger btn-block" type="button" id="btn-lock-now" data-password-login>立即锁定</button>
           </div>
         </div>
       </section>

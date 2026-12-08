@@ -26,7 +26,7 @@ import { chunksForPlainRange, pvidChunkLayout } from "./stream-play.js";
 
 export const PBKDF2_ITERATIONS = 600_000;
 export const CHUNK_SIZE = 1024 * 1024;
-export const DECRYPT_BLOB_MAX_BYTES = 64 * 1024 * 1024;
+export const DECRYPT_BLOB_MAX_BYTES = 256 * 1024 * 1024;
 export const DECRYPT_RANGE_MAX_BYTES = 16 * 1024 * 1024;
 export const SALT_BYTES = 16;
 export const IV_BYTES = 12;

@@ -394,7 +394,8 @@ describe("大文件导出流式解密", () => {
     assert.match(handoffFn, /startLargeExportStream/);
     assert.equal(/createObjectURL/.test(handoffFn), false);
     assert.equal(/createObjectURL/.test(streamFn), false);
-    assert.equal(/decryptPvidBlob/.test(streamFn), false);
+    assert.match(streamFn, /decryptPvidBlob/);
+    assert.match(streamFn, /DECRYPT_BLOB_MAX_BYTES/);
     assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(streamFn), false);
     assert.match(streamFn, /streamDownload\s*=\s*true/);
     assert.match(streamFn, /type:\s*"ready"/);
@@ -412,7 +413,7 @@ describe("大文件导出流式解密", () => {
     const blobBranch = saveFn.slice(saveFn.indexOf("if (!sess.plainFile)"));
     assert.equal(/createElement\(\s*["']iframe["']\s*\)/.test(blobBranch), false);
     assert.match(sw, /export-download/);
-    assert.match(sw, /gitbb-v31/);
+    assert.match(sw, /gitbb-v32/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     const namedPath = exportDownloadPath("tmp", "tok", "假期.mp4");
     assert.match(namedPath, /export-download\/tmp\//);
@@ -605,7 +606,7 @@ describe("大文件导出流式解密", () => {
 
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v31/);
+    assert.match(sw, /gitbb-v32/);
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
     assert.match(app, /startLargeExportStream/);
@@ -614,12 +615,13 @@ describe("大文件导出流式解密", () => {
     assert.match(app, /function confirmLargeExportShare/);
     assert.equal(/function finishLargeDownloadKeepCopy/.test(app), false);
     assert.match(app, /MSG_EXPORT_OPEN|gitbb-export-open/);
-    // 大文件入口：流式写 OPFS + Web Share；禁止整包 decryptPvidBlob / createObjectURL
+    // 256MB 以内整段解密后本机保存；再大的才走服务线程。禁止写 OPFS 明文。
     const startLarge = app.slice(
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function handoffPlainExport")
     );
-    assert.equal(/decryptPvidBlob/.test(startLarge), false);
+    assert.match(startLarge, /decryptPvidBlob/);
+    assert.match(startLarge, /DECRYPT_BLOB_MAX_BYTES/);
     assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(startLarge), false);
     assert.match(startLarge, /streamDownload\s*=\s*true/);
     assert.equal(/createObjectURL/.test(startLarge), false);
@@ -668,7 +670,7 @@ describe("大文件导出流式解密", () => {
 
   it("SW waitUntil 等待流结束，abort 发送 end cancelled", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v31/);
+    assert.match(sw, /gitbb-v32/);
     const exportFn = sw.slice(
       sw.indexOf("async function handleExportDownload"),
       sw.indexOf('self.addEventListener("message"')
@@ -744,7 +746,7 @@ describe("大文件导出流式解密", () => {
     assert.equal(/navigator\.share/.test(startFn), false);
     assert.match(startFn, /type:\s*"ready"/);
     assert.match(startFn, /streamDownload\s*=\s*true/);
-    assert.equal(/plainFile/.test(startFn), false);
+    assert.match(startFn, /plainFile/);
     const saveFn = extractTopLevelFunction(app, "confirmLargeExportShare");
     const clickAt = saveFn.indexOf("link.click()");
     const removeAt = saveFn.indexOf("removeTransferredLargeExport");
@@ -989,6 +991,8 @@ describe("大文件导出流式解密", () => {
       readRoot("sw.js").indexOf("self.addEventListener(\"message\"")
     );
     assert.equal(/status:\s*204/.test(exportFn), false);
+    assert.equal(/status:\s*416/.test(exportFn), false);
+    assert.match(exportFn, /rangeStart = 0/);
     assert.match(exportFn, /Content-Disposition/);
     assert.match(exportFn, /contentDispositionAttachment/);
     assert.match(exportFn, /askAnyWindowClient/);
@@ -1128,7 +1132,7 @@ describe("导出流程", () => {
     assert.deepEqual(remainingAfterStop(ids, 0), ids);
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
-    assert.match(app, /chooseExportBundle/);
+    assert.match(app, /chooseExportBundle\(\s*items\.length\s*,\s*false\s*\)/);
     assert.match(app, /EXPORT_APPLE_LIMIT_NOTE/);
     assert.match(readRoot("js/export.js"), /因苹果系统限制，无法一次性导出完毕，请逐个确认导出/);
     assert.equal(app.includes("armExportItem"), false);
@@ -1287,7 +1291,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v31/);
+    assert.match(sw, /gitbb-v32/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);

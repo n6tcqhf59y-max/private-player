@@ -32,6 +32,8 @@ export const KEY_RECOVERY_GUARD = "recoveryGuard";
 export const KEY_JOBS = "jobs";
 /** 诊断环形缓冲（明文数字与状态，不含文件名）。 */
 export const KEY_DIAG = "diag";
+/** 本机记住的解密密钥。关闭密码登录后，打开应用不再询问路径。 */
+export const KEY_DEVICE_DEK = "device-dek";
 export const MEMORY_FALLBACK_MAX_BYTES = 64 * 1024 * 1024;
 export const DIAG_MAX_EVENTS = 200;
 

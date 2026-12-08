@@ -14,6 +14,8 @@ import {
   PVID_HEADER_SIZE,
   CHUNK_SIZE,
   CryptoError,
+  DEK_BYTES,
+  DECRYPT_BLOB_MAX_BYTES,
 } from "./crypto.js";
 import {
   APP_UPDATE_SEEN_KEY,
@@ -54,6 +56,7 @@ import {
   quotaFree,
   StorageError,
   KEY_JOBS,
+  KEY_DEVICE_DEK,
   appendDiagEvent,
   loadDiag,
   saveDiag,
@@ -113,6 +116,7 @@ import {
   EXPORT_SHARE_MAX_BYTES,
   EXPORT_STREAM_TEMP_KEEP_MS,
   EXPORT_START_TIMEOUT_MS,
+  EXPORT_HANDOFF_GRACE_MS,
   EXPORT_SESSION_HARD_CAP_MS,
   EXPORT_HIDDEN_SUPPRESS_MAX_MS,
   MSG_EXPORT_OPEN,
@@ -209,6 +213,7 @@ const state = {
   pendingPin: null,
   secretMode: null,
   gate: { mode: "unlock", digits: "", first: "", notice: null },
+  passwordLogin: false,
 };
 
 function beginBusy() {
@@ -222,6 +227,7 @@ function endBusy() {
 }
 
 function canAutoLock() {
+  if (!state.passwordLogin) return false;
   const stream = state.exportStream;
   const streamActive = Boolean(
     stream &&
@@ -457,6 +463,7 @@ function resumeIdleClock() {
 }
 
 async function lock(_reason) {
+  if (!state.passwordLogin) return;
   if (state.exportStream && !isExportStreamTerminal(state.exportStream.state)) {
     await cancelExportStream("lock");
   }
@@ -497,6 +504,48 @@ async function loadCatalog() {
   }
 }
 
+async function rememberDeviceKey(dekBytes) {
+  if (!(dekBytes instanceof Uint8Array) || dekBytes.length !== DEK_BYTES) return;
+  const copy = new Uint8Array(dekBytes);
+  await kvSet(KEY_DEVICE_DEK, copy);
+}
+
+async function unlockFromDeviceKey() {
+  const dekBytes = asBytes(await kvGet(KEY_DEVICE_DEK));
+  if (!dekBytes || dekBytes.length !== DEK_BYTES || !state.vaultRecord) return false;
+  try {
+    state.dekBytes = dekBytes;
+    state.dekKey = await importDEK(dekBytes);
+  } catch {
+    await kvDelete(KEY_DEVICE_DEK);
+    state.dekBytes = null;
+    state.dekKey = null;
+    return false;
+  }
+  await afterUnlock();
+  return true;
+}
+
+async function provisionWithoutPassword() {
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  const pin = Array.from(bytes, (b) => String(b % 10)).join("");
+  const { record, dekBytes } = await createVaultRecord(pin, { pin: true });
+  await kvSet(KEY_VAULT, record);
+  await rememberDeviceKey(dekBytes);
+  state.vaultRecord = record;
+  state.recoveryRecord = null;
+  state.pinFails = 0;
+  state.recoveryGuard = clearRecoveryGuard();
+  await kvSet(KEY_PIN_FAILS, 0);
+  await kvSet(KEY_RECOVERY_GUARD, state.recoveryGuard);
+  state.dekBytes = dekBytes;
+  state.dekKey = await importDEK(dekBytes);
+  state.catalog = emptyCatalog();
+  await persistCatalog();
+  await afterUnlock();
+}
+
 async function afterUnlock() {
   state.unlocked = true;
   await loadCatalog();
@@ -523,6 +572,7 @@ async function unlockWithPassword(password) {
   state.recoveryGuard = clearRecoveryGuard();
   await kvSet(KEY_PIN_FAILS, 0);
   await kvSet(KEY_RECOVERY_GUARD, state.recoveryGuard);
+  await rememberDeviceKey(dekBytes);
   await afterUnlock();
 }
 
@@ -548,7 +598,7 @@ function gateNoticeText() {
     case "change-confirm":
       return "再走一遍新路径。";
     default:
-      return "";
+      return state.passwordLogin ? "" : "再走一次原来的路径。通过之后，打开应用就不再询问。";
   }
 }
 
@@ -780,6 +830,7 @@ async function finishSetup(question, answer) {
   state.dekKey = await importDEK(dekBytes);
   state.catalog = emptyCatalog();
   await persistCatalog();
+  await rememberDeviceKey(dekBytes);
   await afterUnlock();
 }
 
@@ -942,8 +993,13 @@ async function submitRecoveryAnswer(raw) {
     state.dekKey = await importDEK(dekBytes);
     state.recoveryGuard = clearRecoveryGuard();
     await kvSet(KEY_RECOVERY_GUARD, state.recoveryGuard);
+    await rememberDeviceKey(dekBytes);
     hideProgress();
     $("secret-answer").value = "";
+    if (!state.passwordLogin) {
+      await afterUnlock();
+      return;
+    }
     showGate("reset-choose");
     toast("回答正确，请设定新的六层路径");
   } catch (err) {
@@ -1432,6 +1488,15 @@ async function continueAfterLargeBatchDone(batch) {
   }
 }
 
+function hasMoreExportBatch() {
+  const batch = state.exportBatch;
+  if (!batch) return false;
+  const ids = Array.isArray(batch.ids) ? batch.ids : [];
+  const next = (Number(batch.index) || 0) + 1;
+  if (next < ids.length) return true;
+  return Array.isArray(batch.pendingSmallIds) && batch.pendingSmallIds.length > 0;
+}
+
 async function continueLargeExportBatch() {
   const batch = state.exportBatch;
   if (!batch) return;
@@ -1448,8 +1513,8 @@ async function decryptExportBatch() {
     abortPlainExport("lock");
     return;
   }
-  const canMany = items.length > 1 && canShareFiles(probeShareFiles(items));
-  const mode = chooseExportBundle(items.length, canMany);
+  // iPhone 的一次分享接不住多个视频，canShare 对空文件会误报可以。多个文件改为逐个保存。
+  const mode = chooseExportBundle(items.length, false);
   state.exportGen += 1;
   const gen = state.exportGen;
   state.plainExport = {
@@ -1814,6 +1879,15 @@ async function confirmLargeExportShare() {
   if (!sess.libraryRemoved && !sess.libraryRemoveStarted) {
     await removeTransferredLargeExport(sess, { keepPlain: true, userSave: true });
   }
+  const urls = [...(sess.downloadUrls || [])];
+  const keepMs = largePlainKeepMs(sess.plainSize);
+  if (hasMoreExportBatch()) {
+    sess.tempPlainId = null;
+    endExportStreamSession("done");
+    setTimeout(() => releaseDownloadUrls(urls), keepMs);
+    await continueLargeExportBatch();
+    return;
+  }
   if (state.exportStream && state.exportStream.sid === sess.sid) renderExportStreamSheet();
 }
 
@@ -2119,6 +2193,7 @@ function onExportProgressMessage(event) {
   if (!data || data.type !== MSG_EXPORT_PROGRESS) return;
   const sess = state.exportStream;
   if (!sess || sess.sid !== data.sid || sess.token !== data.token) return;
+  clearExportHandoffWait(sess);
   const at = Number(data.at) || Date.now();
   const sent = Number(data.sent) || 0;
   if (!state.exportRateMeter) state.exportRateMeter = createRateMeter();
@@ -2185,12 +2260,81 @@ async function removeTransferredLargeExport(sess = state.exportStream, options =
   }
 }
 
+function clearExportHandoffWait(sess) {
+  if (!sess) return;
+  sess.failStamp = (Number(sess.failStamp) || 0) + 1;
+  if (sess.failTimer) {
+    clearTimeout(sess.failTimer);
+    sess.failTimer = null;
+  }
+}
+
+function acceptExportHandoff(sess) {
+  const sent = Math.max(Number(sess.sentBytes) || 0, Number(sess.plainSize) || 0);
+  sess.saveConfirmed = true;
+  clearExportHandoffWait(sess);
+  applyExportStreamEvent({ type: "end", outcome: "complete", sent, at: Date.now() });
+  const finished = state.exportStream;
+  if (!finished || finished.sid !== sess.sid) return;
+  removeTransferredLargeExport(finished, {
+    streamDownload: true,
+    userSave: true,
+    outcome: "complete",
+  }).then(() => {
+    if (!state.exportStream || state.exportStream.sid !== finished.sid) return;
+    if (hasMoreExportBatch()) {
+      void continueLargeExportBatch();
+      return;
+    }
+    state.exportStream.sheetHidden = false;
+    renderExportStreamSheet();
+  });
+}
+
+function noteExportHandoffFailure(sess, outcome) {
+  const sid = sess.sid;
+  const stamp = (sess.failStamp = (Number(sess.failStamp) || 0) + 1);
+  if (sess.failTimer) clearTimeout(sess.failTimer);
+  sess.failTimer = setTimeout(() => {
+    const cur = state.exportStream;
+    if (!cur || cur.sid !== sid || cur.failStamp !== stamp || cur.saveConfirmed) return;
+    if (cur.state === "transferred") return;
+    const sent = Number(cur.sentBytes) || 0;
+    if (cur.userSaveRequested && cur.downloadStarted && cur.plainSize > 0 && sent >= cur.plainSize) {
+      acceptExportHandoff(cur);
+      return;
+    }
+    applyExportStreamEvent({
+      type: "end",
+      outcome: outcome === "cancelled" ? "cancelled" : "error",
+      failReason: outcome === "cancelled" ? "download-cancelled" : "sw-gone",
+      sent,
+      at: Date.now(),
+    });
+    if (state.exportStream && state.exportStream.sid === sid) {
+      state.exportStream.sheetHidden = false;
+      renderExportStreamSheet();
+    }
+  }, EXPORT_HANDOFF_GRACE_MS);
+}
+
 function onExportEndMessage(event) {
   const data = event.data;
   if (!data || data.type !== MSG_EXPORT_END) return;
   const sess = state.exportStream;
   if (!sess || sess.sid !== data.sid || sess.token !== data.token) return;
   const outcome = data.outcome || "complete";
+  if (
+    (outcome === "cancelled" || outcome === "error") &&
+    sess.streamDownload &&
+    sess.userSaveRequested &&
+    !sess.saveConfirmed
+  ) {
+    if (data.sent != null) sess.sentBytes = Math.max(Number(sess.sentBytes) || 0, Number(data.sent) || 0);
+    noteExportHandoffFailure(sess, outcome);
+    return;
+  }
+  clearExportHandoffWait(sess);
   applyExportStreamEvent({
     type: "end",
     outcome,
@@ -2199,6 +2343,9 @@ function onExportEndMessage(event) {
     at: Date.now(),
   });
   const finished = state.exportStream;
+  const advanceAfter = Boolean(
+    finished?.streamDownload && finished.userSaveRequested && outcome === "complete" && hasMoreExportBatch()
+  );
   if (finished?.streamDownload && finished.userSaveRequested && outcome === "complete") {
     finished.saveConfirmed = true;
     removeTransferredLargeExport(finished, {
@@ -2206,12 +2353,16 @@ function onExportEndMessage(event) {
       userSave: true,
       outcome: "complete",
     }).then(() => {
-      if (state.exportStream && state.exportStream.sid === finished.sid) {
-        state.exportStream.sheetHidden = false;
-        renderExportStreamSheet();
+      if (!state.exportStream || state.exportStream.sid !== finished.sid) return;
+      if (advanceAfter && hasMoreExportBatch()) {
+        void continueLargeExportBatch();
+        return;
       }
+      state.exportStream.sheetHidden = false;
+      renderExportStreamSheet();
     });
   }
+  if (advanceAfter) return;
   if (state.exportStream) state.exportStream.sheetHidden = false;
   if (isExportStreamTerminal(state.exportStream?.state)) {
     releaseExportStreamTransport();
@@ -2229,6 +2380,7 @@ function onExportDownloadStarted(event) {
   if (!sess) return;
   if (data.sid && sess.sid !== data.sid) return;
   if (data.token && sess.token !== data.token) return;
+  clearExportHandoffWait(sess);
   if (state.exportStreamTimers?.start) {
     clearTimeout(state.exportStreamTimers.start);
     state.exportStreamTimers.start = null;
@@ -2334,6 +2486,7 @@ async function startLargeExportStream(item) {
     /* 文案由 exportStreamStatusLines 处理 */
   }
 
+  clearExportStreamTimers();
   state.exportStreamTimers = {
     start: null,
     stall: setInterval(() => {
@@ -2350,6 +2503,43 @@ async function startLargeExportStream(item) {
     }, EXPORT_SESSION_HARD_CAP_MS),
   };
 
+  // 不超过内存上限的大文件整段解密后用本机链接保存。
+  // 再大的才走服务线程。iPhone 对那种下载会先发短 Range，以前因此提示「请重新保存」。
+  if (header.originalSize <= DECRYPT_BLOB_MAX_BYTES) {
+    beginBusy();
+    try {
+      showProgress("正在本机解密", fileName, 0);
+      const plain = await decryptPvidBlob(state.dekKey, enc, {
+        mime: exportLargeDownloadMime(),
+        onProgress: (done, total) => {
+          if (!state.exportStream || state.exportStream.sid !== sid) return;
+          showProgress("正在本机解密", `${fileName}（${formatBytes(done)} / ${formatBytes(total || header.originalSize)}）`, total ? done / total : 0);
+        },
+      });
+      if (!state.exportStream || state.exportStream.sid !== sid) return;
+      state.exportStream.plainFile = new File([plain], fileName, {
+        type: exportLargeDownloadMime(),
+        lastModified: Date.now(),
+      });
+      state.exportStream.streamDownload = false;
+      applyExportStreamEvent({ type: "ready", sent: header.originalSize, at: Date.now() });
+      if (state.exportStream && state.exportStream.sid === sid) {
+        state.exportStream.sheetHidden = false;
+        state.exportStream.downloadStarted = false;
+        renderExportStreamSheet();
+      }
+    } catch {
+      if (state.exportStream && state.exportStream.sid === sid) {
+        applyExportStreamEvent({ type: "fail", failReason: "decrypt-fail", at: Date.now() });
+        state.exportStream.sheetHidden = false;
+        renderExportStreamSheet();
+      }
+    } finally {
+      hideProgress();
+      endBusy();
+    }
+    return;
+  }
   // 大文件不再先写一份明文到 OPFS。那份会按原视频大小把本站数据撑上去，解密过程中一直涨。
   if (!navigator.serviceWorker?.controller) {
     applyExportStreamEvent({ type: "fail", failReason: "no-controller", at: Date.now() });
@@ -3169,6 +3359,7 @@ async function handleBackupFile(file) {
       await kvSet(KEY_CATALOG, parsed.encCatalog);
       state.dekBytes = opened.dekBytes;
       state.dekKey = opened.dekKey;
+      await rememberDeviceKey(opened.dekBytes);
       hideProgress();
       await afterUnlock();
       toast(`已恢复 ${state.catalog.videos.length} 个文件`);
@@ -3287,6 +3478,9 @@ function updateFaceUnlockButton() {
 }
 
 async function refreshSettingsPane() {
+  for (const el of document.querySelectorAll("[data-password-login]")) {
+    el.hidden = !state.passwordLogin;
+  }
   $("setting-autolock").value = String(IDLE_LOCK_MS);
   const ver = $("diag-cache-version");
   if (ver) {
@@ -3309,12 +3503,12 @@ async function refreshSettingsPane() {
     $("storage-persist").textContent = "无法检测";
   }
   const enrolled = Boolean(state.webauthn && state.webauthn.wrappedDEK);
-  $("btn-enroll-face").hidden = enrolled || state.prfSupport === "no";
-  $("btn-remove-face").hidden = !enrolled;
+  $("btn-enroll-face").hidden = !state.passwordLogin || enrolled || state.prfSupport === "no";
+  $("btn-remove-face").hidden = !state.passwordLogin || !enrolled;
   const changeLabel = $("btn-change-pass")?.querySelector(".label");
   if (changeLabel) changeLabel.textContent = state.recoveryRecord ? "更改六层路径" : "改成六层路径";
   const secretBtn = $("btn-change-secret");
-  if (secretBtn) secretBtn.hidden = !state.recoveryRecord;
+  if (secretBtn) secretBtn.hidden = !state.passwordLogin || !state.recoveryRecord;
   $("face-note").textContent = enrolled
     ? "已启用基于 WebAuthn PRF 的面容打开。加密根仍是六层路径；面容只用于安全派生解包密钥，不会把密钥明文存放在磁盘上。"
     : describePrfSupport(state.prfSupport);
@@ -3607,6 +3801,7 @@ function bindEvents() {
       state.recoveryGuard = clearRecoveryGuard();
       await kvSet(KEY_PIN_FAILS, 0);
       await kvSet(KEY_RECOVERY_GUARD, state.recoveryGuard);
+      await rememberDeviceKey(dekBytes);
       await afterUnlock();
     } catch (err) {
       if (err?.name === "NotAllowedError") toast("已取消");
@@ -4028,6 +4223,20 @@ async function boot() {
     state.prfSupport = await detectWebAuthnPrf();
   } catch {
     state.prfSupport = "no";
+  }
+  if (!state.passwordLogin && state.vaultRecord && (await unlockFromDeviceKey())) {
+    void maybeShowAppUpdate();
+    return;
+  }
+  if (!state.passwordLogin && !state.vaultRecord) {
+    try {
+      await provisionWithoutPassword();
+    } catch (err) {
+      showGate("setup-choose");
+      toast(err?.message || "没能准备资料库");
+    }
+    void maybeShowAppUpdate();
+    return;
   }
   if (!state.vaultRecord) {
     showGate("setup-choose");
