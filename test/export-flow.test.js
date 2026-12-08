@@ -68,6 +68,15 @@ function readRoot(path) {
   return readFileSync(new URL(path, root), "utf8");
 }
 
+function extractTopLevelFunction(src, name) {
+  const re = new RegExp(`^(?:async\\s+)?function\\s+${name}\\s*\\(`, "m");
+  const m = re.exec(src);
+  if (!m) throw new Error(`找不到顶层函数 ${name}`);
+  const end = src.indexOf("\n}\n", m.index);
+  if (end < 0) throw new Error(`函数 ${name} 没有结束`);
+  return src.slice(m.index, end + 3);
+}
+
 function randomBytes(size) {
   const out = new Uint8Array(size);
   crypto.getRandomValues(out);
@@ -240,6 +249,70 @@ describe("大文件导出流式解密", () => {
     assert.equal(/new\s+File\s*\(\s*\[/.test(materializeFn), false);
     assert.equal(/arrayBuffer\s*\(/.test(materializeFn), false);
     assert.match(app, /link\.download\s*=\s*downloadName/);
+  });
+
+  it("问题 11：filesForHandoff 真实存在，点保存经 materialize 取暂存 File/Blob", async () => {
+    const app = readRoot("js/app.js");
+    // 定义必须存在（此前只调用、未定义，点击 keepOpen 按钮静默 ReferenceError）。
+    const defs = app.match(/^(?:async\s+)?function\s+filesForHandoff\s*\(/gm) || [];
+    assert.equal(defs.length, 1);
+    const filesFn = extractTopLevelFunction(app, "filesForHandoff");
+    assert.match(filesFn, /await\s+materializeExportFile\(entry\)/);
+    assert.equal(/new\s+File\s*\(/.test(filesFn), false);
+    assert.equal(/arrayBuffer\s*\(/.test(filesFn), false);
+
+    const handoffFn = extractTopLevelFunction(app, "handoffPlainExport");
+    assert.match(handoffFn, /await\s+filesForHandoff\(exp\)/);
+    const materializeFn = extractTopLevelFunction(app, "materializeExportFile");
+    assert.equal(/new\s+File\s*\(/.test(materializeFn), false);
+    assert.equal(/arrayBuffer\s*\(/.test(materializeFn), false);
+
+    // 行为：两个合计 <10MB 的小视频，一次分享时一起取；逐个模式只取当前一个。
+    const stagedA = new File([randomBytes(3 * 1024)], "a.mp4", { type: "video/mp4" });
+    const stagedB = new Blob([randomBytes(2 * 1024)], { type: "video/mp4" });
+    const store = new Map([
+      ["t-a", stagedA],
+      ["t-b", stagedB],
+    ]);
+    const reads = [];
+    const run = new Function(
+      "readExportPlain",
+      [
+        extractTopLevelFunction(app, "exportEntryPlainReady"),
+        materializeFn,
+        filesFn,
+        "return filesForHandoff;",
+      ].join("\n")
+    )(async (tempId, options) => {
+      reads.push([tempId, options?.fileName]);
+      return store.get(tempId) || null;
+    });
+    const mkEntry = (tempPlainId, exportName) => ({
+      tempPlainId,
+      exportName,
+      plainReady: true,
+      file: null,
+      session: { phase: "ready" },
+    });
+    const a = mkEntry("t-a", "a.mp4");
+    const b = mkEntry("t-b", "b.mp4");
+    const files = await run({ mode: "files", entries: [a, b], index: 0 });
+    assert.equal(files.length, 2);
+    assert.equal(files[0], stagedA);
+    assert.equal(files[1], stagedB);
+    assert.deepEqual(reads, [
+      ["t-a", "a.mp4"],
+      ["t-b", "b.mp4"],
+    ]);
+    const one = await run({ mode: "sequential", entries: [a, b], index: 1 });
+    assert.equal(one.length, 1);
+    assert.equal(one[0], stagedB);
+
+    // 暂存丢失或未就绪时返回空数组，交给 handoff 提示，不抛错。
+    store.delete("t-b");
+    assert.deepEqual(await run({ mode: "files", entries: [a, b], index: 0 }), []);
+    const notReady = { ...mkEntry("t-a", "a.mp4"), plainReady: false };
+    assert.deepEqual(await run({ mode: "files", entries: [notReady], index: 0 }), []);
   });
 
   it("大文件不应走 Web Share，避免整段明文进堆", () => {

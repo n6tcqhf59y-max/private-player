@@ -2177,6 +2177,19 @@ async function startLargeExportStream(item) {
 }
 
 
+async function filesForHandoff(exp) {
+  const entries =
+    exp.mode === "sequential" ? [exp.entries[exp.index]].filter(Boolean) : exp.entries || [];
+  const files = [];
+  for (const entry of entries) {
+    if (!exportEntryPlainReady(entry) || entry.session.phase !== "ready") return [];
+    const file = await materializeExportFile(entry);
+    if (!file) return [];
+    files.push(file);
+  }
+  return files;
+}
+
 async function handoffPlainExport(gen) {
 
   const exp = state.plainExport;
