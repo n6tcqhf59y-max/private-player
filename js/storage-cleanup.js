@@ -8,6 +8,79 @@ export function isTempPlaintextIdbKey(key) {
   return String(key).startsWith("export-plain:");
 }
 
+function badOpfsSegment(part) {
+  return (
+    !part ||
+    part === "." ||
+    part === ".." ||
+    part.includes("/") ||
+    part.includes("\\") ||
+    part.includes("\0")
+  );
+}
+
+/**
+ * temp 只允许 exports/ 里的明文。
+ * owned 还允许 videos/*.pvid 和 thumbs/*.pth，供用户删除和清残留时把空间还回去。
+ */
+export function opfsReleaseAllowed(parts, name, intent) {
+  const list = Array.isArray(parts) ? parts.map((part) => String(part)) : [];
+  const fileName = String(name || "");
+  const segments = [...list, fileName];
+  if (!fileName || segments.some(badOpfsSegment)) return false;
+  if (segments.some((part) => part === "videos" || part === "thumbs")) {
+    if (intent !== "owned" || list.length !== 1) return false;
+    if (list[0] === "videos") return fileName.endsWith(".pvid");
+    if (list[0] === "thumbs") return fileName.endsWith(".pth");
+    return false;
+  }
+  if (list[0] !== "exports") return false;
+  return intent === "temp" || intent === "owned";
+}
+
+/** 目录里没有的 videos/*.pvid 和 thumbs/*.pth。 */
+export function selectOrphanMedia(files, catalogIds) {
+  const known = new Set((catalogIds || []).map((id) => String(id)));
+  const items = [];
+  for (const file of files || []) {
+    const parts = Array.isArray(file?.parts) ? file.parts.map((part) => String(part)) : [];
+    const name = String(file?.name || "");
+    if (parts.length !== 1) continue;
+    let kind = "";
+    let id = "";
+    if (parts[0] === "videos" && name.endsWith(".pvid")) {
+      kind = "video";
+      id = name.slice(0, -".pvid".length);
+    } else if (parts[0] === "thumbs" && name.endsWith(".pth")) {
+      kind = "thumb";
+      id = name.slice(0, -".pth".length);
+    } else {
+      continue;
+    }
+    if (!id || known.has(id)) continue;
+    items.push({ kind, id, parts, name });
+  }
+  return items;
+}
+
+/** OPFS 已有同名加密文件时，IndexedDB 里的 video: / thumb: 是重复副本。 */
+export function selectRedundantIdbKeys(keys, present) {
+  const videos = new Set((present?.videos || []).map((id) => String(id)));
+  const thumbs = new Set((present?.thumbs || []).map((id) => String(id)));
+  const out = [];
+  for (const key of keys || []) {
+    const text = String(key);
+    if (text.startsWith("video:")) {
+      const id = text.slice("video:".length);
+      if (id && videos.has(id)) out.push(text);
+    } else if (text.startsWith("thumb:")) {
+      const id = text.slice("thumb:".length);
+      if (id && thumbs.has(id)) out.push(text);
+    }
+  }
+  return out;
+}
+
 /** 只留下 exports/ 里的明文（含没下完的）和 export-plain:。 */
 export function selectTempPlaintext(found) {
   const items = [];

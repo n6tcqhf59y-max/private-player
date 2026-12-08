@@ -48,8 +48,21 @@ describe("本机存储核对", () => {
     assert.match(text, /https:\/\/example\/export-download\/1：3 B（3 字节）/);
     assert.match(text, /没有。浏览器没有把占用拆开。/);
     assert.match(text, /WebKit 临时存储接口：没有/);
-    assert.match(text, /这一版只核对，不删除/);
+    assert.match(text, /这一页只核对/);
     assert.equal(text.includes("videos/a.pvid"), true);
+    assert.equal(text.includes("清掉本站网站数据"), false);
+  });
+
+  it("占用比能列出的文件多出 1MB 以上时，说明这块历史空洞要备份后才能清掉", () => {
+    const text = formatStorageReport(
+      {
+        usage: 8 * 1024 * 1024,
+        opfs: [{ parts: ["videos"], name: "a.pvid", bytes: 1024 }],
+      },
+      formatBytes
+    );
+    assert.match(text, /先导出加密备份/);
+    assert.match(text, /清掉本站网站数据/);
   });
 
   it("打开时先核对，这一版不删除多余文件，也不删加密视频", () => {
@@ -74,6 +87,8 @@ describe("本机存储核对", () => {
     assert.equal(/sweepLegacyExports|maybeCleanupTempPlaintext|releaseTempPlaintext/.test(boot), false);
     const sw = readFileSync(new URL("sw.js", root), "utf8");
     const activate = sw.slice(sw.indexOf('self.addEventListener("activate"'), sw.indexOf('self.addEventListener("fetch"'));
-    assert.equal(/caches\.delete/.test(activate), false);
+    assert.match(activate, /caches\.delete/);
+    assert.match(activate, /gitbb-v/);
+    assert.equal(/removeEntry/.test(activate), false);
   });
 });

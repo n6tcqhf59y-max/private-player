@@ -9,7 +9,6 @@ import {
   decryptBytes,
   encryptBlobChunked,
   decryptPvidBlob,
-  decryptPvidToWritable,
   decryptPvidRange,
   parsePvidHeader,
   PVID_HEADER_SIZE,
@@ -43,7 +42,6 @@ import {
   readEncryptedVideo,
   deleteEncryptedVideo,
   deleteEncryptedThumb,
-  writeExportPlain,
   readExportPlain,
   deleteExportPlain,
   collectTempPlaintext,
@@ -63,6 +61,8 @@ import {
   saveDiag,
   listOrphanVideos,
   deleteOrphanVideo,
+  releaseOrphanMedia,
+  dropRedundantIdbBlobs,
   MEMORY_FALLBACK_MAX_BYTES,
 } from "./storage.js";
 import { buildBackupBlob, parseBackupBlob, openBackupWithPassword } from "./backup.js";
@@ -513,6 +513,7 @@ async function afterUnlock() {
   refreshSettingsPane();
   showView("view-library");
   bumpActivity();
+  void reclaimUnusedStorage();
 }
 
 async function unlockWithPassword(password) {
@@ -1097,7 +1098,7 @@ function exportStillCurrent(gen) {
 
 
 function exportEntryPlainReady(entry) {
-  return Boolean(entry && entry.plainReady && entry.tempPlainId && entry.exportName);
+  return Boolean(entry && entry.plainReady && entry.exportName && (entry.file || entry.tempPlainId));
 }
 
 function exportEntryDisplayName(entry) {
@@ -1105,6 +1106,7 @@ function exportEntryDisplayName(entry) {
 }
 
 async function materializeExportFile(entry) {
+  if (entry?.file) return entry.file;
   if (!entry?.tempPlainId || !entry.exportName) return null;
   const staged = await readExportPlain(entry.tempPlainId, { fileName: entry.exportName });
   if (!staged) return null;
@@ -1489,7 +1491,6 @@ async function decryptExportEntry(index, gen, options = {}) {
   const entry = exp.entries[index];
   if (!entry) return false;
   if (isLargeExportItem(entry.item)) {
-    // 大于 32MiB 禁止 writeExportPlain 整文件明文暂存。
     abortPlainExport("cancel", { silent: true });
     await startLargeExportStream(entry.item);
     return false;
@@ -1519,36 +1520,32 @@ async function decryptExportEntry(index, gen, options = {}) {
     const mime = exportContentType(entry.item.name, entry.item.mime);
     const name = exportFileName(entry.item.name, mime);
     const parsedTime = Date.parse(entry.item.createdAt || "");
-    const tempId = randomId();
-    entry.tempPlainId = tempId;
+    entry.tempPlainId = null;
     entry.exportName = name;
     entry.exportMime = mime;
     entry.exportLastModified = Number.isFinite(parsedTime) ? parsedTime : Date.now();
     entry.plainReady = false;
     entry.file = null;
-    await writeExportPlain(
-      tempId,
-      async (writable) => {
-        await decryptPvidToWritable(state.dekKey, enc, writable, {
-          onProgress: (done, total) => {
-            if (!exportStillCurrent(gen)) return;
-            showProgress(
-              "正在本机解密",
-              `${prefix}第 ${label}（${formatBytes(done)} / ${formatBytes(total || entry.item.size || 0)}）`,
-              total ? done / total : 0
-            );
-          },
-        });
+    const plain = await decryptPvidBlob(state.dekKey, enc, {
+      mime,
+      onProgress: (done, total) => {
+        if (!exportStillCurrent(gen)) return;
+        showProgress(
+          "正在本机解密",
+          `${prefix}第 ${label}（${formatBytes(done)} / ${formatBytes(total || entry.item.size || 0)}）`,
+          total ? done / total : 0
+        );
       },
-      { fileName: name, mime }
-    );
+    });
     if (!exportStillCurrent(gen)) {
-      entry.tempPlainId = null;
+      entry.file = null;
       entry.plainReady = false;
-      deleteExportPlain(tempId).catch(() => {});
       return false;
     }
-    // 弹出「请点保存」前不 readExportPlain / new File，避免整段明文再进内存。
+    entry.file = new File([plain], name, {
+      type: mime,
+      lastModified: entry.exportLastModified,
+    });
     entry.plainReady = true;
     const ready = applyExportAction(entry.session, { type: "decrypt-ok" });
     if (ready.rejected || ready.deleteEncryptedCopy || !exportStillCurrent(gen)) {
@@ -3926,6 +3923,27 @@ async function maybeShowAppUpdate() {
     body: `更新时间：${when}`,
     actions: [{ label: "知道了", className: "btn-primary" }],
   });
+}
+
+async function reclaimUnusedStorage() {
+  if (exportWorkActive()) return;
+  try {
+    await sweepLegacyExports();
+  } catch {
+    /* 旧缓存清不掉不阻断 */
+  }
+  try {
+    const removed = await releaseOrphanMedia((state.catalog?.videos || []).map((video) => video.id));
+    if (removed) toast(`已清掉 ${removed} 个没有进入目录的残留文件`);
+  } catch {
+    /* 残留清不掉不阻断 */
+  }
+  try {
+    await dropRedundantIdbBlobs();
+  } catch {
+    /* 重复副本清不掉不阻断 */
+  }
+  await maybeCleanupTempPlaintext();
 }
 
 async function maybeCleanupTempPlaintext() {

@@ -215,7 +215,7 @@ describe("大文件导出流式解密", () => {
     assert.equal(bytesEqual(new Uint8Array(await viaBlob.arrayBuffer()), plain), true);
   });
 
-  it("导出入口改为流式写入暂存，不再在 decryptExportEntry 里整包 decryptPvidBlob", () => {
+  it("32MB 以下的导出只放在内存里，不再写 OPFS 明文", () => {
     const app = readRoot("js/app.js");
     const cryptoSrc = readRoot("js/crypto.js");
     const storageSrc = readRoot("js/storage.js");
@@ -224,21 +224,21 @@ describe("大文件导出流式解密", () => {
     assert.match(storageSrc, /export async function readExportPlain/);
     assert.match(storageSrc, /export async function deleteExportPlain/);
     assert.match(storageSrc, /sanitizeExportFileName/);
-    assert.match(app, /decryptPvidToWritable/);
-    assert.match(app, /writeExportPlain/);
     assert.match(app, /tempPlainId|startLargeExportStream/);
     assert.match(app, /materializeExportFile/);
     const fn = app.slice(app.indexOf("async function decryptExportEntry"), app.indexOf("function showReadyToSaveSheet"));
-    assert.match(fn, /decryptPvidToWritable/);
-    assert.match(fn, /writeExportPlain/);
-    assert.match(fn, /fileName:\s*name/);
+    assert.match(fn, /decryptPvidBlob/);
+    assert.match(fn, /new File\(/);
     assert.match(fn, /plainReady\s*=\s*true/);
-    assert.equal(fn.includes("decryptPvidBlob"), false);
+    assert.equal(fn.includes("writeExportPlain"), false);
+    assert.equal(fn.includes("decryptPvidToWritable"), false);
     assert.equal(/await\s+readExportPlain/.test(fn), false);
-    assert.equal(/new\s+File\s*\(\s*\[/.test(fn), false);
+    const guardAt = fn.indexOf("isLargeExportItem(entry.item)");
+    const blobAt = fn.indexOf("decryptPvidBlob");
+    assert.ok(guardAt >= 0 && blobAt > guardAt);
   });
 
-  it("弹出请点保存之前不 readExportPlain、不 new File 整段明文；点保存才 materialize", () => {
+  it("小文件在解密时放进内存 File，点保存不再读 OPFS，也不把整段再拷一遍", () => {
     const app = readRoot("js/app.js");
     const decryptFn = app.slice(
       app.indexOf("async function decryptExportEntry"),
@@ -254,7 +254,7 @@ describe("大文件导出流式解密", () => {
     );
     assert.match(decryptFn, /entry\.plainReady\s*=\s*true/);
     assert.equal(/await\s+readExportPlain/.test(decryptFn), false);
-    assert.equal(/new\s+File\s*\(\s*\[/.test(decryptFn), false);
+    assert.match(decryptFn, /new File\(/);
     assert.match(app, /exportEntryPlainReady/);
     assert.match(handoffFn, /filesForHandoff/);
     assert.match(materializeFn, /readExportPlain/);
@@ -331,8 +331,29 @@ describe("大文件导出流式解密", () => {
     const one = await run({ mode: "sequential", entries: [a, b], index: 1 });
     assert.equal(one.length, 1);
     assert.equal(one[0], stagedB);
+    const memoryFile = new File([randomBytes(4)], "mem.mp4", { type: "video/mp4" });
+    reads.length = 0;
+    const fromMemory = await run({
+      mode: "files",
+      entries: [
+        {
+          tempPlainId: null,
+          exportName: "mem.mp4",
+          plainReady: true,
+          file: memoryFile,
+          session: { phase: "ready" },
+        },
+      ],
+      index: 0,
+    });
+    assert.equal(fromMemory.length, 1);
+    assert.equal(fromMemory[0], memoryFile);
+    assert.deepEqual(reads, []);
 
     // 暂存丢失或未就绪时返回空数组，交给 handoff 提示，不抛错。
+    // 已经取进内存的 File 还在；这里清掉，模拟还没取到、磁盘暂存也没了。
+    a.file = null;
+    b.file = null;
     store.delete("t-b");
     assert.deepEqual(await run({ mode: "files", entries: [a, b], index: 0 }), []);
     const notReady = { ...mkEntry("t-a", "a.mp4"), plainReady: false };
@@ -631,10 +652,10 @@ describe("大文件导出流式解密", () => {
     );
     assert.match(decryptFn, /isLargeExportItem\(entry\.item\)/);
     assert.match(decryptFn, /startLargeExportStream\(entry\.item\)/);
-    // 大文件分支必须在 writeExportPlain 之前拦截并 return。
     const guardAt = decryptFn.indexOf("isLargeExportItem(entry.item)");
-    const writeAt = decryptFn.indexOf("writeExportPlain");
-    assert.ok(guardAt >= 0 && writeAt > guardAt);
+    const blobAt = decryptFn.indexOf("decryptPvidBlob");
+    assert.ok(guardAt >= 0 && blobAt > guardAt);
+    assert.equal(decryptFn.includes("writeExportPlain"), false);
 
     const beginFn = app.slice(
       app.indexOf("async function beginLargeExportBatch"),

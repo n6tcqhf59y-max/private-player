@@ -9,6 +9,9 @@ import {
   cleanupDoneText,
   cleanupRatio,
   cleanupStatusText,
+  opfsReleaseAllowed,
+  selectOrphanMedia,
+  selectRedundantIdbKeys,
   selectTempPlaintext,
 } from "../js/storage-cleanup.js";
 
@@ -75,7 +78,7 @@ describe("进应用时清掉明文暂存", () => {
   it("先把文件截成空再删除，启动时用这个进度，不删加密视频", () => {
     const storage = readFileSync(new URL("js/storage.js", root), "utf8");
     const release = storage.slice(
-      storage.indexOf("async function emptyThenRemoveOpfsFile"),
+      storage.indexOf("async function releaseOpfsFile"),
       storage.indexOf("export async function releaseTempPlaintext")
     );
     assert.match(release, /truncate\(0\)/);
@@ -90,6 +93,8 @@ describe("进应用时清掉明文暂存", () => {
     assert.match(worker, /truncate\(0\)/);
     assert.ok(worker.indexOf("truncate(0)") < worker.lastIndexOf("removeEntry"));
     assert.match(worker, /exports/);
+    assert.match(worker, /opfsReleaseAllowed/);
+    assert.match(worker, /owned/);
     const app = readFileSync(new URL("js/app.js", root), "utf8");
     const ui = app.slice(app.indexOf("async function maybeCleanupTempPlaintext"), app.indexOf("async function boot"));
     assert.match(ui, /cleanupStatusText/);
@@ -99,5 +104,91 @@ describe("进应用时清掉明文暂存", () => {
     const boot = app.slice(app.indexOf("async function boot"));
     assert.match(boot, /showStorageReport/);
     assert.equal(/sweepLegacyExports|maybeCleanupTempPlaintext|releaseTempPlaintext/.test(boot), false);
+  });
+
+  it("删掉的加密视频和缩略图可以先截成 0，临时清理仍然碰不到它们", () => {
+    assert.equal(opfsReleaseAllowed(["videos"], "abc.pvid", "owned"), true);
+    assert.equal(opfsReleaseAllowed(["thumbs"], "abc.pth", "owned"), true);
+    assert.equal(opfsReleaseAllowed(["exports", "t1"], "movie.mp4", "temp"), true);
+    assert.equal(opfsReleaseAllowed(["exports"], "t1.bin", "temp"), true);
+    assert.equal(opfsReleaseAllowed(["videos"], "abc.pvid", "temp"), false);
+    assert.equal(opfsReleaseAllowed(["thumbs"], "abc.pth", "temp"), false);
+    assert.equal(opfsReleaseAllowed(["exports", "videos"], "a.pvid", "owned"), false);
+    assert.equal(opfsReleaseAllowed(["videos"], "../x.pvid", "owned"), false);
+    assert.equal(opfsReleaseAllowed(["videos"], "abc.txt", "owned"), false);
+    assert.equal(opfsReleaseAllowed(["videos", "nested"], "abc.pvid", "owned"), false);
+  });
+
+  it("只有不在目录里的加密文件和缩略图算残留", () => {
+    const items = selectOrphanMedia(
+      [
+        { parts: ["videos"], name: "keep.pvid" },
+        { parts: ["videos"], name: "gone.pvid" },
+        { parts: ["thumbs"], name: "keep.pth" },
+        { parts: ["thumbs"], name: "gone.pth" },
+        { parts: ["exports"], name: "x.bin" },
+        { parts: ["videos", "nested"], name: "gone.pvid" },
+      ],
+      ["keep"]
+    );
+    assert.deepEqual(
+      items.map((item) => `${item.kind}:${item.id}`),
+      ["video:gone", "thumb:gone"]
+    );
+  });
+
+  it("OPFS 里已经有的视频，只丢掉 IndexedDB 里的同一份", () => {
+    assert.deepEqual(
+      selectRedundantIdbKeys(
+        ["video:a", "video:b", "thumb:a", "thumb:c", "export-plain:t", "vault"],
+        { videos: ["a"], thumbs: ["a"] }
+      ),
+      ["video:a", "thumb:a"]
+    );
+    assert.deepEqual(selectRedundantIdbKeys(["video:a"], { videos: [], thumbs: [] }), []);
+  });
+
+  it("删除加密视频、缩略图和导出暂存都先截成 0 再删", () => {
+    const storage = readFileSync(new URL("js/storage.js", root), "utf8");
+    const release = storage.slice(
+      storage.indexOf("async function releaseOpfsFile"),
+      storage.indexOf("async function emptyThenRemoveOpfsFile")
+    );
+    assert.match(release, /truncate\(0\)/);
+    assert.ok(release.indexOf("truncate(0)") < release.indexOf("removeEntry"));
+    assert.match(release, /opfsReleaseAllowed/);
+    const video = storage.slice(
+      storage.indexOf("export async function deleteEncryptedVideo"),
+      storage.indexOf("export async function writeEncryptedThumb")
+    );
+    const thumb = storage.slice(
+      storage.indexOf("export async function deleteEncryptedThumb"),
+      storage.indexOf("function exportPlainKey")
+    );
+    const plain = storage.slice(
+      storage.indexOf("export async function deleteExportPlain"),
+      storage.indexOf("export async function requestPersist")
+    );
+    assert.match(video, /releaseOpfsFile/);
+    assert.match(thumb, /releaseOpfsFile/);
+    assert.match(plain, /releaseOpfsFile/);
+    assert.match(plain, /walkExports/);
+  });
+
+  it("解锁后清残留和旧缓存，核对页本身不删文件", () => {
+    const app = readFileSync(new URL("js/app.js", root), "utf8");
+    const after = app.slice(app.indexOf("async function afterUnlock"), app.indexOf("async function unlockWithPassword"));
+    assert.match(after, /reclaimUnusedStorage/);
+    const reclaim = app.slice(app.indexOf("async function reclaimUnusedStorage"), app.indexOf("async function showStorageReport"));
+    assert.match(reclaim, /sweepLegacyExports/);
+    assert.match(reclaim, /releaseOrphanMedia/);
+    assert.match(reclaim, /dropRedundantIdbBlobs/);
+    assert.match(reclaim, /maybeCleanupTempPlaintext/);
+    assert.equal(/deleteEncryptedVideo/.test(reclaim), false);
+    const sw = readFileSync(new URL("sw.js", root), "utf8");
+    const activate = sw.slice(sw.indexOf('self.addEventListener("activate"'), sw.indexOf("const PLAY_RANGE_MAX"));
+    assert.match(activate, /caches\.delete/);
+    assert.match(activate, /gitbb-v\\d\+/);
+    assert.equal(/removeEntry/.test(activate), false);
   });
 });

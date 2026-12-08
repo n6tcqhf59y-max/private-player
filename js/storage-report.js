@@ -83,6 +83,11 @@ export function storageReportSummary(snapshot, format) {
           ? `比本页能列出的多 ${human(gap, format)}`
           : `比本页能列出的少 ${human(-gap, format)}`;
     lines.push(`浏览器 storage.estimate 约 ${human(usage, format)}，${relation}`);
+    if (gap > 1024 * 1024) {
+      lines.push(
+        "多出的占用已经没有对应文件。先导出加密备份，再到系统设置里清掉本站网站数据，然后从备份恢复。"
+      );
+    }
   }
   if (snapshot?.webkitTemporary?.usage != null && Number.isFinite(Number(snapshot.webkitTemporary.usage))) {
     lines.push(`WebKit 临时存储约 ${human(snapshot.webkitTemporary.usage, format)}`);
@@ -266,7 +271,9 @@ export function storageReportDetail(snapshot, format) {
   lines.push(webkitLine("WebKit 临时存储", snapshot?.webkitTemporary, format));
   lines.push(webkitLine("WebKit 持久存储", snapshot?.webkitPersistent, format));
   lines.push("");
-  lines.push("这一版只核对，不删除。");
+  lines.push(
+    "这一页只核对。解锁后会清掉明文暂存、不在目录里的残留，以及更旧的程序缓存。目录里的加密视频会留下。"
+  );
   const errors = Array.isArray(snapshot?.errors) ? snapshot.errors.filter(Boolean) : [];
   if (errors.length) {
     lines.push("");

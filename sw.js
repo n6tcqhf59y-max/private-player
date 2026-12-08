@@ -92,7 +92,18 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
-      // 这一版只核对占用，激活时不删除旧缓存。
+      const names = await caches.keys();
+      const versions = names.filter((name) => /^gitbb-v\d+$/.test(name));
+      let bestN = -1;
+      for (const name of versions) {
+        const n = Number(name.slice("gitbb-v".length));
+        if (n > bestN) bestN = n;
+      }
+      await Promise.all(
+        versions
+          .filter((name) => Number(name.slice("gitbb-v".length)) !== bestN)
+          .map((name) => caches.delete(name))
+      );
       await self.clients.claim();
     })()
   );

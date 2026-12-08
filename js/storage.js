@@ -10,6 +10,9 @@ import {
   cleanupRatio,
   isProtectedOpfsPath,
   isTempPlaintextIdbKey,
+  opfsReleaseAllowed,
+  selectOrphanMedia,
+  selectRedundantIdbKeys,
   selectTempPlaintext,
 } from "./storage-cleanup.js";
 
@@ -159,6 +162,11 @@ async function opfsRead(dirName, fileName) {
 }
 
 async function opfsRemove(dirName, fileName) {
+  const intent = dirName === "exports" ? "temp" : "owned";
+  if (opfsReleaseAllowed([dirName], fileName, intent)) {
+    await releaseOpfsFile([dirName], fileName, intent);
+    return;
+  }
   try {
     const dir = await getDir(dirName, false);
     await dir.removeEntry(fileName);
@@ -266,8 +274,11 @@ export async function readEncryptedVideo(id) {
 }
 
 export async function deleteEncryptedVideo(id) {
-  if (await hasOPFS()) await opfsRemove("videos", `${id}.pvid`);
-  await idbDeleteBlob(videoKey(id));
+  const safe = String(id || "");
+  if (safe && !/[\\/\u0000]/.test(safe) && (await hasOPFS())) {
+    await releaseOpfsFile(["videos"], `${safe}.pvid`, "owned");
+  }
+  await idbDeleteBlob(videoKey(safe));
 }
 
 export async function writeEncryptedThumb(id, blob) {
@@ -287,8 +298,11 @@ export async function readEncryptedThumb(id) {
 }
 
 export async function deleteEncryptedThumb(id) {
-  if (await hasOPFS()) await opfsRemove("thumbs", `${id}.pth`);
-  await idbDeleteBlob(thumbKey(id));
+  const safe = String(id || "");
+  if (safe && !/[\\/\u0000]/.test(safe) && (await hasOPFS())) {
+    await releaseOpfsFile(["thumbs"], `${safe}.pth`, "owned");
+  }
+  await idbDeleteBlob(thumbKey(safe));
 }
 
 function exportPlainKey(tempId) {
@@ -347,16 +361,6 @@ async function opfsReadExport(tempId, fileName) {
   }
 }
 
-async function opfsRemoveExport(tempId) {
-  try {
-    const root = await getDir("exports", false);
-    await root.removeEntry(tempId, { recursive: true });
-  } catch (err) {
-    if (err && (err.name === "NotFoundError" || err.name === "TypeError")) return;
-    throw err;
-  }
-}
-
 /**
  * 导出解密暂存：优先 OPFS，按最终文件名写入，避免大文件明文整段进内存。
  * options.fileName 为分享/下载用的最终名字。source 可为 Blob/File，或 async (writable) => {}。
@@ -370,7 +374,7 @@ export async function writeExportPlain(tempId, source, options = {}) {
       return "opfs";
     } catch (err) {
       try {
-        await opfsRemoveExport(tempId);
+        await releaseExportTree(tempId);
       } catch {
         /* 忽略不完整文件 */
       }
@@ -438,16 +442,41 @@ export async function readExportPlain(tempId, options = {}) {
 }
 
 export async function deleteExportPlain(tempId) {
-  if (await hasOPFS()) {
-    await opfsRemoveExport(tempId);
-    // 兼容上一版用 exports/{tempId}.bin 的残留
-    try {
-      await opfsRemove("exports", `${tempId}.bin`);
-    } catch {
-      /* 忽略 */
-    }
+  const id = String(tempId || "");
+  if (id && !/[\\/\u0000]/.test(id) && (await hasOPFS())) {
+    await releaseExportTree(id);
   }
-  await idbDeleteBlob(exportPlainKey(tempId));
+  await idbDeleteBlob(exportPlainKey(id));
+}
+
+/** 先把这份导出明文截成 0，再删目录。直接删目录不会让 Safari 的占用下降。 */
+async function releaseExportTree(tempId) {
+  let exportsDir;
+  try {
+    const root = await navigator.storage.getDirectory();
+    exportsDir = await root.getDirectoryHandle("exports", { create: false });
+  } catch {
+    return;
+  }
+  await releaseOpfsFile(["exports"], `${tempId}.bin`, "temp");
+  let dir;
+  try {
+    dir = await exportsDir.getDirectoryHandle(tempId, { create: false });
+  } catch {
+    return;
+  }
+  const files = [];
+  const directories = [];
+  await walkExports(dir, ["exports", tempId], files, directories);
+  for (const file of files) {
+    await releaseOpfsFile(file.parts, file.name, "temp");
+  }
+  await removeExportDirectories(directories);
+  try {
+    await exportsDir.removeEntry(tempId);
+  } catch {
+    /* 目录已经空了，或已经不在 */
+  }
 }
 
 export async function requestPersist() {
@@ -573,32 +602,72 @@ export async function appendDiagEvent(event) {
   return diag;
 }
 
-export async function listOrphanVideos(catalogIds) {
-  const known = new Set((catalogIds || []).map(String));
-  const orphans = [];
-  if (await hasOPFS()) {
-    try {
-      const dir = await getDir("videos", false);
-      for await (const [name, handle] of dir.entries()) {
-        if (!name.endsWith(".pvid")) continue;
-        const id = name.slice(0, -5);
-        if (known.has(id)) continue;
-        let size = 0;
-        try {
-          if (handle.kind === "file") {
-            const file = await handle.getFile();
-            size = file.size;
-          }
-        } catch {
-          size = 0;
+async function listMediaFiles(dirName, suffix) {
+  const found = [];
+  if (!(await hasOPFS())) return found;
+  try {
+    const root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle(dirName, { create: false });
+    for await (const [name, handle] of dir.entries()) {
+      if (!String(name).endsWith(suffix)) continue;
+      let bytes = 0;
+      try {
+        if (handle?.kind === "file" || typeof handle?.getFile === "function") {
+          bytes = Number((await handle.getFile()).size) || 0;
         }
-        orphans.push({ id, name, size, backend: "opfs" });
+      } catch {
+        bytes = 0;
       }
-    } catch {
-      /* 无 videos 目录 */
+      found.push({ parts: [dirName], name: String(name), bytes });
     }
+  } catch {
+    /* 没有这个目录 */
   }
-  return orphans;
+  return found;
+}
+
+export async function listOrphanMedia(catalogIds) {
+  const found = [...(await listMediaFiles("videos", ".pvid")), ...(await listMediaFiles("thumbs", ".pth"))];
+  return selectOrphanMedia(found, catalogIds).map((item) => {
+    const raw = found.find((file) => file.name === item.name && file.parts[0] === item.parts[0]);
+    return { ...item, bytes: raw?.bytes || 0 };
+  });
+}
+
+export async function listOrphanVideos(catalogIds) {
+  const items = await listOrphanMedia(catalogIds);
+  return items
+    .filter((item) => item.kind === "video")
+    .map((item) => ({ id: item.id, name: item.name, size: item.bytes || 0, backend: "opfs" }));
+}
+
+export async function releaseOrphanMedia(catalogIds) {
+  const orphans = await listOrphanMedia(catalogIds);
+  const videoIds = new Set(orphans.filter((item) => item.kind === "video").map((item) => item.id));
+  for (const id of videoIds) await deleteOrphanVideo(id);
+  for (const item of orphans) {
+    if (item.kind === "thumb" && !videoIds.has(item.id)) await deleteEncryptedThumb(item.id);
+  }
+  return orphans.length;
+}
+
+export async function dropRedundantIdbBlobs() {
+  if (!(await hasOPFS())) return [];
+  const videos = (await listMediaFiles("videos", ".pvid")).map((file) => file.name.slice(0, -".pvid".length));
+  const thumbs = (await listMediaFiles("thumbs", ".pth")).map((file) => file.name.slice(0, -".pth".length));
+  let keys = [];
+  try {
+    const db = await openDb();
+    keys = await idbReq(db.transaction(BLOB_STORE, "readonly").objectStore(BLOB_STORE).getAllKeys());
+  } catch {
+    return [];
+  }
+  const redundant = selectRedundantIdbKeys(
+    (keys || []).map((key) => idbKeyText(key)),
+    { videos, thumbs }
+  );
+  for (const key of redundant) await idbDeleteBlob(key);
+  return redundant;
 }
 
 export async function deleteOrphanVideo(id) {
@@ -681,7 +750,7 @@ export async function collectTempPlaintext() {
 let releaseWorker = null;
 let releaseSeq = 0;
 
-function askReleaseWorker(parts, name) {
+function askReleaseWorker(parts, name, intent) {
   if (typeof Worker !== "function") return Promise.resolve({ ok: false });
   if (!releaseWorker) {
     try {
@@ -711,7 +780,12 @@ function askReleaseWorker(parts, name) {
     };
     worker.addEventListener("message", onMessage);
     try {
-      worker.postMessage({ id, parts, name });
+      worker.postMessage({
+        id,
+        parts,
+        name,
+        intent: intent === "owned" ? "owned" : "temp",
+      });
     } catch {
       clearTimeout(timer);
       worker.removeEventListener("message", onMessage);
@@ -720,16 +794,27 @@ function askReleaseWorker(parts, name) {
   });
 }
 
-async function emptyThenRemoveOpfsFile(parts, name) {
-  const path = [...(parts || []), name];
-  if (isProtectedOpfsPath(path) || parts?.[0] !== "exports") throw new Error("protected");
-  const released = await askReleaseWorker(parts, name);
+async function releaseOpfsFile(parts, name, intent) {
+  if (!opfsReleaseAllowed(parts, name, intent)) throw new Error("protected");
+  const released = await askReleaseWorker(parts, name, intent);
   if (released?.ok) return;
-  let dir = await navigator.storage.getDirectory();
-  for (const part of parts) {
-    dir = await dir.getDirectoryHandle(part, { create: false });
+  let dir;
+  try {
+    dir = await navigator.storage.getDirectory();
+    for (const part of parts) {
+      dir = await dir.getDirectoryHandle(part, { create: false });
+    }
+  } catch (err) {
+    if (err && (err.name === "NotFoundError" || err.name === "TypeError")) return;
+    throw err;
   }
-  const fileHandle = await dir.getFileHandle(name, { create: false });
+  let fileHandle;
+  try {
+    fileHandle = await dir.getFileHandle(name, { create: false });
+  } catch (err) {
+    if (err && (err.name === "NotFoundError" || err.name === "TypeError")) return;
+    throw err;
+  }
   if (typeof fileHandle.createWritable === "function") {
     const writable = await fileHandle.createWritable({ keepExistingData: false });
     try {
@@ -739,6 +824,10 @@ async function emptyThenRemoveOpfsFile(parts, name) {
     }
   }
   await dir.removeEntry(name);
+}
+
+async function emptyThenRemoveOpfsFile(parts, name) {
+  await releaseOpfsFile(parts, name, "temp");
 }
 
 async function removeExportDirectories(directories) {
