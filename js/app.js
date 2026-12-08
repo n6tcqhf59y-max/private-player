@@ -28,6 +28,7 @@ import {
   cleanupDoneText,
   cleanupStatusText,
 } from "./storage-cleanup.js";
+import { formatStorageReport } from "./storage-report.js";
 import {
   kvGet,
   kvSet,
@@ -46,6 +47,7 @@ import {
   readExportPlain,
   deleteExportPlain,
   collectTempPlaintext,
+  measureSiteStorage,
   releaseTempPlaintext,
   requestPersist,
   storageEstimate,
@@ -3973,6 +3975,54 @@ async function maybeCleanupTempPlaintext() {
   });
 }
 
+async function showStorageReport() {
+  if (exportWorkActive()) return false;
+  showProgress("正在核对存储", "正在读取本机占用", 0);
+  let snapshot = null;
+  try {
+    snapshot = await measureSiteStorage((text) => showProgress("正在核对存储", text, 0));
+  } catch (err) {
+    hideProgress();
+    openSheet({
+      title: "存储核对失败",
+      body: String(err?.message || err || "读不到本机占用"),
+      actions: [
+        {
+          label: "知道了",
+          className: "btn-primary",
+          onClick: () => {
+            void maybeShowAppUpdate();
+          },
+        },
+      ],
+    });
+    return true;
+  }
+  hideProgress();
+  const pre = document.createElement("pre");
+  pre.textContent = formatStorageReport(snapshot, formatBytes);
+  pre.style.whiteSpace = "pre-wrap";
+  pre.style.overflowWrap = "anywhere";
+  pre.style.margin = "0 0 16px";
+  pre.style.font = "inherit";
+  pre.style.fontSize = "13px";
+  pre.style.lineHeight = "1.45";
+  openSheet({
+    title: "本机存储核对",
+    body: pre,
+    actions: [
+      {
+        label: "知道了",
+        className: "btn-primary",
+        onClick: () => {
+          void maybeShowAppUpdate();
+        },
+      },
+    ],
+  });
+  return true;
+}
+
 async function boot() {
   bindEvents();
   if (!(await isSecureAppContext())) {
@@ -3987,11 +4037,6 @@ async function boot() {
     await appendDiagEvent({ kind: "boot", bootCount: diag.bootCount });
   } catch {
     /* 诊断失败不阻断 */
-  }
-  try {
-    await sweepLegacyExports();
-  } catch {
-    /* 清扫失败不阻断 */
   }
   registerSw();
   state.settings = await loadSettings();
@@ -4023,12 +4068,13 @@ async function boot() {
   } else {
     showGate("unlock");
   }
+  let reported = false;
   try {
-    await maybeCleanupTempPlaintext();
+    reported = await showStorageReport();
   } catch {
-    /* 清理失败不阻断打开 */
+    /* 核对失败不阻断打开 */
   }
-  void maybeShowAppUpdate();
+  if (!reported) void maybeShowAppUpdate();
 }
 
 boot();

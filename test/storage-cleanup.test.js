@@ -97,6 +97,7 @@ describe("进应用时清掉明文暂存", () => {
     assert.match(ui, /releaseTempPlaintext/);
     assert.equal(/deleteEncryptedVideo/.test(ui), false);
     const boot = app.slice(app.indexOf("async function boot"));
-    assert.match(boot, /maybeCleanupTempPlaintext/);
+    assert.match(boot, /showStorageReport/);
+    assert.equal(/sweepLegacyExports|maybeCleanupTempPlaintext|releaseTempPlaintext/.test(boot), false);
   });
 });

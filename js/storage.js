@@ -4,6 +4,9 @@
  */
 
 import {
+  byteSizeOfValue,
+} from "./storage-report.js";
+import {
   cleanupRatio,
   isProtectedOpfsPath,
   isTempPlaintextIdbKey,
@@ -791,5 +794,205 @@ export async function releaseTempPlaintext(found, onProgress) {
   }
   await removeExportDirectories(found?.directories || []);
   return { doneBytes, totalBytes, doneCount, totalCount, failedCount };
+}
+
+function idbKeyText(key) {
+  if (typeof key === "string" || typeof key === "number" || typeof key === "boolean") return String(key);
+  try {
+    return JSON.stringify(key);
+  } catch {
+    return String(key);
+  }
+}
+
+function openExistingDb(name) {
+  if (name === DB_NAME) return openDb();
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(name);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("打不开数据库"));
+  });
+}
+
+async function eachStoreEntry(db, storeName, visit) {
+  const tx = db.transaction(storeName, "readonly");
+  const store = tx.objectStore(storeName);
+  await new Promise((resolve, reject) => {
+    const req = store.openCursor();
+    req.onerror = () => reject(req.error || tx.error || new Error("读不到记录"));
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        resolve();
+        return;
+      }
+      visit(cursor.key, cursor.value);
+      cursor.continue();
+    };
+  });
+}
+
+async function responseBodyBytes(response) {
+  const header = response?.headers?.get?.("content-length");
+  if (header != null && header !== "" && Number.isFinite(Number(header)) && Number(header) >= 0) {
+    return Number(header);
+  }
+  if (response?.body?.getReader) {
+    const reader = response.body.getReader();
+    let bytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value?.byteLength || 0;
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        /* 已经放开 */
+      }
+    }
+    return bytes;
+  }
+  if (typeof response?.blob === "function") {
+    const blob = await response.blob();
+    return Number(blob?.size) || 0;
+  }
+  return 0;
+}
+
+/** 只读测量。不删除 OPFS、IndexedDB 或 Cache Storage。 */
+export async function measureSiteStorage(onStatus) {
+  const errors = [];
+  const say = (text) => {
+    try {
+      onStatus?.(text);
+    } catch {
+      /* 进度失败不影响测量 */
+    }
+  };
+  const opfs = [];
+  const opfsDirs = [];
+  say("正在列出 OPFS");
+  if (await hasOPFS()) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      const walk = async (dir, parts) => {
+        if (parts.length) opfsDirs.push(parts.join("/"));
+        for (const { name, handle } of await readDirEntries(dir)) {
+          if (!name || name === "." || name === "..") continue;
+          if (handleIsDirectory(handle)) {
+            await walk(handle, [...parts, name]);
+            continue;
+          }
+          let bytes = 0;
+          try {
+            if (typeof handle.getFile === "function") bytes = Number((await handle.getFile()).size) || 0;
+          } catch (err) {
+            errors.push(`OPFS ${[...parts, name].join("/")}：${err?.message || err}`);
+          }
+          opfs.push({ parts: [...parts], name, bytes });
+        }
+      };
+      await walk(root, []);
+    } catch (err) {
+      errors.push(`OPFS：${err?.message || err}`);
+    }
+  } else {
+    errors.push("OPFS：这台设备读不到原私有文件系统");
+  }
+
+  const idb = [];
+  say("正在列出 IndexedDB");
+  try {
+    const names = [];
+    if (typeof indexedDB?.databases === "function") {
+      try {
+        const found = await indexedDB.databases();
+        for (const item of found || []) {
+          if (item?.name && !names.includes(item.name)) names.push(item.name);
+        }
+      } catch (err) {
+        errors.push(`IndexedDB 数据库列表：${err?.message || err}`);
+      }
+    } else {
+      errors.push("IndexedDB：列不出全部数据库，只打开本应用自己的库");
+    }
+    if (!names.includes(DB_NAME)) names.push(DB_NAME);
+    for (const name of names) {
+      let db = null;
+      try {
+        say(`正在列出 IndexedDB ${name}`);
+        db = await openExistingDb(name);
+        const stores = [...db.objectStoreNames];
+        for (const storeName of stores) {
+          await eachStoreEntry(db, storeName, (key, value) => {
+            const sized = byteSizeOfValue(value);
+            idb.push({
+              db: name,
+              store: storeName,
+              key: idbKeyText(key),
+              bytes: sized.bytes,
+              kind: sized.kind,
+            });
+          });
+        }
+      } catch (err) {
+        errors.push(`IndexedDB ${name}：${err?.message || err}`);
+      } finally {
+        if (db && name !== DB_NAME) {
+          try {
+            db.close();
+          } catch {
+            /* 忽略 */
+          }
+        }
+      }
+    }
+  } catch (err) {
+    errors.push(`IndexedDB：${err?.message || err}`);
+  }
+
+  const caches = [];
+  say("正在列出 Cache Storage");
+  if (typeof globalThis.caches?.keys === "function") {
+    try {
+      const names = await globalThis.caches.keys();
+      for (const name of names) {
+        say(`正在列出缓存 ${name}`);
+        const cache = await globalThis.caches.open(name);
+        const requests = await cache.keys();
+        for (const request of requests) {
+          const url = typeof request === "string" ? request : request?.url || "";
+          try {
+            const response = await cache.match(request);
+            const bytes = response ? await responseBodyBytes(response) : 0;
+            caches.push({ cache: name, url, bytes });
+          } catch (err) {
+            errors.push(`缓存 ${name} ${url}：${err?.message || err}`);
+            caches.push({ cache: name, url, bytes: 0 });
+          }
+        }
+      }
+    } catch (err) {
+      errors.push(`Cache Storage：${err?.message || err}`);
+    }
+  } else {
+    errors.push("Cache Storage：读不到 caches");
+  }
+
+  let usage = null;
+  let quota = null;
+  try {
+    const est = await storageEstimate();
+    if (est) {
+      usage = Number(est.usage) || 0;
+      quota = Number(est.quota) || 0;
+    }
+  } catch (err) {
+    errors.push(`storage.estimate：${err?.message || err}`);
+  }
+  return { usage, quota, opfs, opfsDirs, idb, caches, errors };
 }
 
