@@ -260,6 +260,18 @@ export function parsePvidHeader(bytes) {
   return { version, chunkSize, originalSize };
 }
 
+/** 完整 PVID 的字节数。短于这个的文件不是这份明文的密文。 */
+export function pvidEncodedSize(originalSize, chunkSize) {
+  const size = Number(originalSize);
+  const span = Number(chunkSize);
+  if (!Number.isFinite(size) || size < 0 || !Number.isFinite(span) || span < 1) return null;
+  if (size === 0) return PVID_HEADER_SIZE;
+  const count = Math.ceil(size / span);
+  const last = pvidChunkLayout(size, span, count - 1);
+  if (!last) return null;
+  return last.encOffset + last.encLength;
+}
+
 export async function encryptChunk(dekKey, plainChunk) {
   return encryptBytes(dekKey, plainChunk);
 }

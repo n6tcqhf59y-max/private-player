@@ -3,6 +3,7 @@
  * 不向网络发送任何数据。
  */
 
+import { PVID_HEADER_SIZE, parsePvidHeader, pvidEncodedSize } from "./crypto.js";
 import {
   byteSizeOfValue,
 } from "./storage-report.js";
@@ -347,13 +348,45 @@ export async function writeEncryptedVideo(id, source, options = {}) {
   return writeToIdb(id, source, options);
 }
 
-export async function readEncryptedVideo(id) {
-  if (await hasOPFS()) {
-    const file = await opfsRead("videos", `${id}.pvid`);
-    if (file) return file;
+/**
+ * complete：头和长度对得上，可以解密。
+ * short：有文件但装不下头里声明的明文（空壳或写到一半）。
+ * corrupt：够长但不是这份 PVID，交给解密报错。
+ * absent：没有，或短于文件头。
+ */
+export async function inspectEncryptedVideo(file) {
+  if (!file || Number(file.size) < PVID_HEADER_SIZE) return "absent";
+  try {
+    const header = new Uint8Array(await file.slice(0, PVID_HEADER_SIZE).arrayBuffer());
+    const parsed = parsePvidHeader(header);
+    const need = pvidEncodedSize(parsed.originalSize, parsed.chunkSize);
+    const size = Number(file.size);
+    if (!Number.isFinite(need)) return "corrupt";
+    if (size < need) return "short";
+    if (size > need) return "corrupt";
+    return "complete";
+  } catch {
+    return "corrupt";
   }
-  const blob = await idbGetBlob(videoKey(id));
-  return blob || null;
+}
+
+/** 完整的 OPFS 优先。OPFS 只是空壳时用 IndexedDB 里的完整副本。两边都没有完整正文则当没有文件。 */
+export function preferEncryptedVideo(opfs, idb, opfsState, idbState) {
+  if (opfsState === "complete" && opfs) return opfs;
+  if (idbState === "complete" && idb) return idb;
+  if (opfsState === "corrupt" && opfs) return opfs;
+  if (idbState === "corrupt" && idb) return idb;
+  return null;
+}
+
+export async function readEncryptedVideo(id) {
+  let opfs = null;
+  if (await hasOPFS()) opfs = await opfsRead("videos", `${id}.pvid`);
+  const opfsState = await inspectEncryptedVideo(opfs);
+  if (opfsState === "complete") return opfs;
+  const idb = await idbGetBlob(videoKey(id));
+  const idbState = await inspectEncryptedVideo(idb);
+  return preferEncryptedVideo(opfs, idb, opfsState, idbState);
 }
 
 export async function deleteEncryptedVideo(id) {
@@ -727,7 +760,13 @@ export async function releaseOrphanMedia(catalogIds) {
 
 export async function dropRedundantIdbBlobs() {
   if (!(await hasOPFS())) return [];
-  const videos = (await listMediaFiles("videos", ".pvid")).map((file) => file.name.slice(0, -".pvid".length));
+  const videos = [];
+  for (const file of await listMediaFiles("videos", ".pvid")) {
+    const id = file.name.slice(0, -".pvid".length);
+    if (!id) continue;
+    const blob = await opfsRead("videos", file.name);
+    if ((await inspectEncryptedVideo(blob)) === "complete") videos.push(id);
+  }
   const thumbs = (await listMediaFiles("thumbs", ".pth")).map((file) => file.name.slice(0, -".pth".length));
   let keys = [];
   try {
