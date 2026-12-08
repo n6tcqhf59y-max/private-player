@@ -1431,6 +1431,9 @@ function startPlainExport(items) {
           if (!state.exportBatch?.ids?.length) return;
           const larges = resolved.filter(isLargeExportItem);
           const smalls = resolved.filter((item) => !isLargeExportItem(item));
+          // #region agent log
+          fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'CDE',location:'js/app.js:startPlainExport',message:'export batch split',data:{count:resolved.length,largeCount:larges.length,smallCount:smalls.length,sizes:resolved.map((item)=>Number(item.size)||0),over32:resolved.map((item)=>(Number(item.size)||0)>EXPORT_SHARE_MAX_BYTES)},timestamp:Date.now()})}).catch(()=>{});
+          // #endregion
           if (larges.length) {
             // 任何 >32MiB 都走按需直出；混选时先逐个导大文件，再导小文件。
             state.exportBatch = {
@@ -1515,6 +1518,9 @@ async function decryptExportBatch() {
   }
   // iPhone 的一次分享接不住多个视频，canShare 对空文件会误报可以。多个文件改为逐个保存。
   const mode = chooseExportBundle(items.length, false);
+  // #region agent log
+  fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'C',location:'js/app.js:decryptExportBatch',message:'small export mode',data:{count:items.length,mode,sizes:items.map((item)=>Number(item.size)||0)},timestamp:Date.now()})}).catch(()=>{});
+  // #endregion
   state.exportGen += 1;
   const gen = state.exportGen;
   state.plainExport = {
@@ -1579,7 +1585,12 @@ async function decryptExportEntry(index, gen, options = {}) {
     showProgress("正在本机解密", `${prefix}第 ${label}`, 0);
     const enc = await readEncryptedVideo(entry.item.id);
     if (!exportStillCurrent(gen)) return false;
-    if (!enc) throw new Error("加密文件丢失，可能已被系统清理。");
+    if (!enc) {
+      const missing = entry.item;
+      abortPlainExport("cancel", { silent: true });
+      offerRemoveMissingEncrypted(missing, "无法开始保存");
+      return false;
+    }
     const mime = exportContentType(entry.item.name, entry.item.mime);
     const name = exportFileName(entry.item.name, mime);
     const parsedTime = Date.parse(entry.item.createdAt || "");
@@ -1806,6 +1817,9 @@ async function confirmLargeExportShare() {
   const sess = state.exportStream;
   if (!sess || sess.state !== "ready") return;
   if (sess.streamDownload) {
+    // #region agent log
+    fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'B',location:'js/app.js:confirmLargeExportShare',message:'stream save click',data:{plainSize:Number(sess.plainSize)||0,hasController:Boolean(navigator.serviceWorker?.controller),batchLeft:Array.isArray(state.exportBatch?.ids)?state.exportBatch.ids.length-(Number(state.exportBatch.index)||0):0},timestamp:Date.now()})}).catch(()=>{});
+    // #endregion
     if (!navigator.serviceWorker?.controller) {
       toast(exportFailText("no-controller"));
       return;
@@ -1843,6 +1857,9 @@ async function confirmLargeExportShare() {
     return;
   }
   if (!sess.plainFile) return;
+  // #region agent log
+  fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'AE',location:'js/app.js:confirmLargeExportShare',message:'memory save click',data:{plainSize:Number(sess.plainSize)||0,fileSize:Number(sess.plainFile.size)||0,more:typeof hasMoreExportBatch==='function'?hasMoreExportBatch():null},timestamp:Date.now()})}).catch(()=>{});
+  // #endregion
   if (shouldShareExportFiles([sess.plainFile])) {
     toast("这个文件没有按大文件保存，请重试");
     return;
@@ -2324,6 +2341,9 @@ function onExportEndMessage(event) {
   const sess = state.exportStream;
   if (!sess || sess.sid !== data.sid || sess.token !== data.token) return;
   const outcome = data.outcome || "complete";
+  // #region agent log
+  fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'B',location:'js/app.js:onExportEndMessage',message:'stream end',data:{outcome,sent:Number(data.sent)||0,plainSize:Number(sess.plainSize)||0,userSave:Boolean(sess.userSaveRequested),streamDownload:Boolean(sess.streamDownload)},timestamp:Date.now()})}).catch(()=>{});
+  // #endregion
   if (
     (outcome === "cancelled" || outcome === "error") &&
     sess.streamDownload &&
@@ -2432,6 +2452,11 @@ async function startLargeExportStream(item) {
     endBusy();
   }
   if (typeof pre === "string") {
+    if (pre === "enc-missing") {
+      state.exportBatch = null;
+      offerRemoveMissingEncrypted(item, "无法开始保存");
+      return;
+    }
     openSheet({
       title: "无法开始保存",
       body: exportFailText(pre),
@@ -2505,6 +2530,9 @@ async function startLargeExportStream(item) {
 
   // 不超过内存上限的大文件整段解密后用本机链接保存。
   // 再大的才走服务线程。iPhone 对那种下载会先发短 Range，以前因此提示「请重新保存」。
+  // #region agent log
+  fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'ABDE',location:'js/app.js:startLargeExportStream',message:'large branch',data:{size:Number(header.originalSize)||0,memory:header.originalSize<=DECRYPT_BLOB_MAX_BYTES,shareMax:EXPORT_SHARE_MAX_BYTES,memoryMax:DECRYPT_BLOB_MAX_BYTES},timestamp:Date.now()})}).catch(()=>{});
+  // #endregion
   if (header.originalSize <= DECRYPT_BLOB_MAX_BYTES) {
     beginBusy();
     try {
@@ -2528,7 +2556,10 @@ async function startLargeExportStream(item) {
         state.exportStream.downloadStarted = false;
         renderExportStreamSheet();
       }
-    } catch {
+    } catch (err) {
+      // #region agent log
+      fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'A',location:'js/app.js:startLargeExportStream',message:'memory decrypt failed',data:{code:err?.code||null,name:err?.name||null,size:Number(header.originalSize)||0},timestamp:Date.now()})}).catch(()=>{});
+      // #endregion
       if (state.exportStream && state.exportStream.sid === sid) {
         applyExportStreamEvent({ type: "fail", failReason: "decrypt-fail", at: Date.now() });
         state.exportStream.sheetHidden = false;
@@ -2629,6 +2660,9 @@ async function handoffPlainExport(gen) {
     }
   } catch (err) {
     failed = err;
+    // #region agent log
+    fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'C',location:'js/app.js:handoffPlainExport',message:'share or download threw',data:{name:err?.name||null,mode:exp.mode,fileCount:files.length,sizes:files.map((file)=>Number(file.size)||0)},timestamp:Date.now()})}).catch(()=>{});
+    // #endregion
   }
   exp.sharing = false;
   const releaseShareGuard = () => {
@@ -2949,6 +2983,24 @@ async function playFromLibrary(startId, shuffle) {
   await loadCurrentVideo(true);
 }
 
+function offerRemoveMissingEncrypted(item, title = "无法查看") {
+  if (!item?.id) return;
+  openSheet({
+    title,
+    body: "这部视频的加密文件已经不在本机，资料库里只剩这条记录。可以从资料库移除，也可以之后从备份恢复。",
+    actions: [
+      {
+        label: "从资料库移除",
+        className: "btn-danger",
+        onClick: async () => {
+          await performDelete(item, "library");
+        },
+      },
+      { label: "关闭", className: "btn-ghost" },
+    ],
+  });
+}
+
 async function loadCurrentVideo(autoplay) {
   const id = state.playQueue?.current;
   const item = state.catalog.videos.find((v) => v.id === id);
@@ -2966,20 +3018,7 @@ async function loadCurrentVideo(autoplay) {
     if (gen !== state.playGen) return;
     if (!enc) {
       hideProgress();
-      openSheet({
-        title: "无法查看",
-        body: "这部视频的加密文件已经不在本机（可能上次导出删到一半，或被系统清理）。可以从资料库移除这条，也可以之后从备份恢复。",
-        actions: [
-          {
-            label: "从资料库移除",
-            className: "btn-danger",
-            onClick: async () => {
-              await performDelete(item, "library");
-            },
-          },
-          { label: "关闭", className: "btn-ghost" },
-        ],
-      });
+      offerRemoveMissingEncrypted(item);
       return;
     }
     const mime = item.mime || guessMime(item.name);
@@ -4105,6 +4144,9 @@ async function maybeShowAppUpdate() {
   }
   const when = formatShanghaiUpdateTime(record.publishedAt);
   if (!when) return;
+  if (exportWorkActive()) return;
+  const stillOpen = $("overlay");
+  if (stillOpen && !stillOpen.hidden) return;
   state.appUpdateShown = true;
   try {
     await kvSet(APP_UPDATE_SEEN_KEY, record.version);

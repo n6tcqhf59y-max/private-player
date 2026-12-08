@@ -413,7 +413,7 @@ describe("大文件导出流式解密", () => {
     const blobBranch = saveFn.slice(saveFn.indexOf("if (!sess.plainFile)"));
     assert.equal(/createElement\(\s*["']iframe["']\s*\)/.test(blobBranch), false);
     assert.match(sw, /export-download/);
-    assert.match(sw, /gitbb-v32/);
+    assert.match(sw, /gitbb-v33/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     const namedPath = exportDownloadPath("tmp", "tok", "假期.mp4");
     assert.match(namedPath, /export-download\/tmp\//);
@@ -606,7 +606,7 @@ describe("大文件导出流式解密", () => {
 
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v32/);
+    assert.match(sw, /gitbb-v33/);
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
     assert.match(app, /startLargeExportStream/);
@@ -670,7 +670,7 @@ describe("大文件导出流式解密", () => {
 
   it("SW waitUntil 等待流结束，abort 发送 end cancelled", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v32/);
+    assert.match(sw, /gitbb-v33/);
     const exportFn = sw.slice(
       sw.indexOf("async function handleExportDownload"),
       sw.indexOf('self.addEventListener("message"')
@@ -782,9 +782,18 @@ describe("大文件导出流式解密", () => {
     );
 
     const loadFn = extractTopLevelFunction(app, "loadCurrentVideo");
-    assert.match(loadFn, /无法查看/);
-    assert.match(loadFn, /从资料库移除/);
-    assert.match(loadFn, /performDelete\(item,\s*"library"\)/);
+    assert.match(loadFn, /offerRemoveMissingEncrypted\(item\)/);
+    const missingFn = extractTopLevelFunction(app, "offerRemoveMissingEncrypted");
+    assert.match(missingFn, /无法查看/);
+    assert.match(missingFn, /只剩这条记录/);
+    assert.match(missingFn, /从资料库移除/);
+    assert.match(missingFn, /performDelete\(item,\s*"library"\)/);
+    const startMissing = extractTopLevelFunction(app, "startLargeExportStream");
+    assert.match(startMissing, /pre === "enc-missing"/);
+    assert.match(startMissing, /offerRemoveMissingEncrypted\(item,\s*"无法开始保存"\)/);
+    const decryptMissing = extractTopLevelFunction(app, "decryptExportEntry");
+    assert.match(decryptMissing, /offerRemoveMissingEncrypted\(missing,\s*"无法开始保存"\)/);
+    assert.equal(decryptMissing.includes("加密文件丢失"), false);
 
     const beginFn = extractTopLevelFunction(app, "beginLargeExportBatch");
     assert.equal(/batch\.ids\s*=\s*items\.map/.test(beginFn), false);
@@ -1291,7 +1300,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v32/);
+    assert.match(sw, /gitbb-v33/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);
