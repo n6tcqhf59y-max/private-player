@@ -69,12 +69,14 @@ function readRoot(path) {
 }
 
 function extractTopLevelFunction(src, name) {
+  // 主线工作树检出为 CRLF，先统一成 LF 再按 "\n}\n" 找函数结束。
+  const text = String(src).replace(/\r\n?/g, "\n");
   const re = new RegExp(`^(?:async\\s+)?function\\s+${name}\\s*\\(`, "m");
-  const m = re.exec(src);
+  const m = re.exec(text);
   if (!m) throw new Error(`找不到顶层函数 ${name}`);
-  const end = src.indexOf("\n}\n", m.index);
+  const end = text.indexOf("\n}\n", m.index);
   if (end < 0) throw new Error(`函数 ${name} 没有结束`);
-  return src.slice(m.index, end + 3);
+  return text.slice(m.index, end + 3);
 }
 
 function randomBytes(size) {
@@ -266,6 +268,18 @@ describe("大文件导出流式解密", () => {
     const materializeFn = extractTopLevelFunction(app, "materializeExportFile");
     assert.equal(/new\s+File\s*\(/.test(materializeFn), false);
     assert.equal(/arrayBuffer\s*\(/.test(materializeFn), false);
+
+    // CRLF 场景（主线工作树检出）：同一源码转成 CRLF 后仍能抽出函数并跑通。
+    const appCrlf = app.replace(/\r?\n/g, "\r\n");
+    assert.ok(appCrlf.includes("\r\n}\r\n"));
+    for (const fnName of ["filesForHandoff", "materializeExportFile", "exportEntryPlainReady", "handoffPlainExport"]) {
+      assert.equal(extractTopLevelFunction(appCrlf, fnName), extractTopLevelFunction(app, fnName));
+    }
+
+    // keepOpen 按钮出错时要 toast，不再静默「点了没反应」。
+    const sheetFn = extractTopLevelFunction(app, "openSheet");
+    const keepOpenBranch = sheetFn.slice(sheetFn.indexOf("if (action.keepOpen)"), sheetFn.indexOf("const run = action.onClick"));
+    assert.match(keepOpenBranch, /try\s*\{[\s\S]*await\s+action\.onClick\?\.\(\)[\s\S]*\}\s*catch[\s\S]*toast\(/);
 
     // 行为：两个合计 <10MB 的小视频，一次分享时一起取；逐个模式只取当前一个。
     const stagedA = new File([randomBytes(3 * 1024)], "a.mp4", { type: "video/mp4" });

@@ -297,7 +297,12 @@ function openSheet({ title, body, actions, center = true, onDismiss = null, pers
     btn.textContent = action.label;
     btn.addEventListener("click", async () => {
       if (action.keepOpen) {
-        await action.onClick?.();
+        try {
+          await action.onClick?.();
+        } catch {
+          // 弹层保持打开时出错不能静默，否则用户只会看到「点了没反应」。
+          toast("这一步没有完成，请再点一次");
+        }
         return;
       }
       const run = action.onClick;
