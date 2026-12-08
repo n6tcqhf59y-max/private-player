@@ -102,9 +102,23 @@ export function largeSavePreparingLines(size) {
   ];
 }
 
-/** 点「保存到系统」之前的说明：大文件走本机下载；下载完成（已交给系统）后会从库里移除，未完成不删。 */
+/** 大文件直出时尽量走「存储到文件」；iOS 仍可能出系统预览时的操作说明。 */
+export const EXPORT_LARGE_SAVE_TO_FILES_HINT =
+  "请优先选「存储到文件」。若出现系统预览或「在某某应用中打开」（例如百度网盘），点「更多…」再选「存储到文件」即可；那只是系统建议，不是唯一保存方式。";
+
+/** 点「保存到系统」之前的说明：大文件走本机下载；完成后回到应用点「确定」才从库里移除，未完成或不点确定不删。 */
 export const EXPORT_LARGE_KEEP_NOTE =
-  "文件较大，点保存后将开始本机下载（不经过系统分享）。请等待下载完成；下载完成后会从 gitbb 移除这条加密视频，未完成则不会移除。";
+  "文件较大，点保存后将开始本机下载（不经过系统分享）。请等待下载完成；" +
+  EXPORT_LARGE_SAVE_TO_FILES_HINT +
+  "回到本应用点「确定」后才会从 gitbb 移除这条加密视频，取消、失败或未点确定则不会移除。";
+
+/**
+ * 大文件直出响应使用的 Content-Type。
+ * 用 octet-stream 降低 iOS 按 video/* 打开 Quick Look /「在某应用中打开」的概率，仍用原文件名保存。
+ */
+export function exportLargeDownloadMime() {
+  return "application/octet-stream";
+}
 
 /**
  * 「请点保存」及同类导出说明：大文件走本机下载，完成后从库里移除；小文件仍用分享后移除说明。
@@ -135,7 +149,8 @@ export function shouldShareExportFiles(files) {
 }
 
 /**
- * 大文件直出：只有 SW 报 end complete（页面进入 transferred）才删除库里的加密副本。
+ * 大文件直出：SW 报 end complete / 页面进入 transferred 后，允许删除库里的加密副本
+ * （实际删除时机由 UI：用户点完成态「确定」；刚进 transferred 不删）。
  * 取消、失败、中断、锁定、超时等不删。
  * 小文件 Web Share（含取消）以及小文件 download-triggered 仍按原规则删除。
  */
@@ -606,6 +621,7 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
   const state = session?.state || "preflight";
   if (state === "starting") {
     lines.push("正在连接系统下载…");
+    lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
     if (!wakeLockOk) {
       lines.push("请保持屏幕常亮。若常自动锁屏，可临时把系统自动锁定设为永不。");
     } else {
@@ -620,8 +636,9 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
       lines.push(`传输中。预计还需${eta}（会随实际速度变化）。`);
     }
     lines.push(
-      "请保持屏幕常亮并留在本应用。系统如果已弹出提示，请先选存放位置，传输还会继续。"
+      "请保持屏幕常亮并留在本应用。系统如果已弹出提示，请先选「存储到文件」；传输还会继续。"
     );
+    lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
     if (!wakeLockOk) {
       lines.push("若常自动锁屏，可临时把系统自动锁定设为永不。");
     }
@@ -632,10 +649,14 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
     lines.push(`已全部交给系统（${formatBytesSafe(total)}）。`);
     if (session?.libraryRemoved) {
       lines.push("请在系统提示或「文件」›下载项里确认。这条加密视频已从 gitbb 移除。");
+      lines.push("点「确定」关闭本面板并回到资料库。");
     } else if (session?.libraryRemoveFailed) {
       lines.push("请在系统提示或「文件」›下载项里确认。没能从 gitbb 移除这条加密视频，它仍在库里。");
+      lines.push("点「确定」关闭本面板并回到资料库。");
     } else {
-      lines.push("请在系统提示或「文件」›下载项里确认。下载完成后会从 gitbb 移除这条加密视频。");
+      lines.push("若还停在系统预览页，先按预览里的「更多…」选「存储到文件」，或关掉预览回到本应用。");
+      lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
+      lines.push("点「确定」关闭本面板并回到资料库；同时会从 gitbb 移除这条加密视频。");
     }
   } else if (state === "interrupted" || state === "failed" || state === "cancelled") {
     lines.push(exportFailText(session?.failReason));
