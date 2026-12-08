@@ -17,6 +17,12 @@ import {
   CryptoError,
 } from "./crypto.js";
 import {
+  APP_UPDATE_SEEN_KEY,
+  formatShanghaiUpdateTime,
+  pickAppUpdateRecord,
+  shouldShowAppUpdate,
+} from "./app-update.js";
+import {
   kvGet,
   kvSet,
   kvDelete,
@@ -1151,6 +1157,7 @@ function abortPlainExport(reason, { silent = false } = {}) {
   closeOverlay();
   hideProgress();
   if (!silent && exp) toast(EXPORT_ABORT_TOAST[reason] || "未删除加密副本");
+  void maybeShowAppUpdate();
 }
 
 function waitUntilVisible(timeoutMs) {
@@ -1842,6 +1849,7 @@ function endExportStreamSession(reason) {
   // 调用方若还要把明文留一会儿给系统读，会先把 tempPlainId 清空再结束会话。
   if (tempId) deleteExportPlain(tempId).catch(() => {});
   if (reason) bumpActivity();
+  void maybeShowAppUpdate();
 }
 
 function applyExportStreamEvent(event) {
@@ -3850,6 +3858,66 @@ async function registerSw() {
   }
 }
 
+function exportWorkActive() {
+  return Boolean(state.plainExport || state.exportStream || state.exportShareActive);
+}
+
+async function readAppUpdateRecords() {
+  if (!globalThis.caches?.keys) return [];
+  const names = await caches.keys();
+  const records = [];
+  for (const name of names) {
+    if (!/^gitbb-v\d+$/.test(name)) continue;
+    const cache = await caches.open(name);
+    const response = await cache.match("./app-update.json");
+    if (!response) continue;
+    try {
+      const data = await response.json();
+      records.push({ version: data?.version || name, publishedAt: data?.publishedAt || "" });
+    } catch {
+      /* 忽略坏记录 */
+    }
+  }
+  return records;
+}
+
+async function maybeShowAppUpdate() {
+  if (state.appUpdateShown) return;
+  if (exportWorkActive()) return;
+  const overlay = $("overlay");
+  if (overlay && !overlay.hidden) return;
+  let record = null;
+  try {
+    record = pickAppUpdateRecord(await readAppUpdateRecords());
+  } catch {
+    return;
+  }
+  const seen = await kvGet(APP_UPDATE_SEEN_KEY);
+  if (
+    !shouldShowAppUpdate({
+      seenVersion: seen || "",
+      currentVersion: record?.version || "",
+      publishedAt: record?.publishedAt || "",
+      exportActive: exportWorkActive(),
+    })
+  ) {
+    return;
+  }
+  const when = formatShanghaiUpdateTime(record.publishedAt);
+  if (!when) return;
+  state.appUpdateShown = true;
+  try {
+    await kvSet(APP_UPDATE_SEEN_KEY, record.version);
+  } catch {
+    /* 记不住就下次再提示一次 */
+  }
+  openSheet({
+    title: "软件已更新",
+    body: `更新时间：${when}`,
+    actions: [{ label: "知道了", className: "btn-primary" }],
+  });
+}
+
 async function boot() {
   bindEvents();
   if (!(await isSecureAppContext())) {
@@ -3900,6 +3968,7 @@ async function boot() {
   } else {
     showGate("unlock");
   }
+  void maybeShowAppUpdate();
 }
 
 boot();

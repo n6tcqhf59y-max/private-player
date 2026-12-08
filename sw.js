@@ -1,6 +1,6 @@
 /* 只缓存程序文件，绝不缓存用户文件。 */
 
-const CACHE = "gitbb-v25";
+const CACHE = "gitbb-v26";
 const ASSETS = [
   "./",
   "./index.html",
@@ -21,6 +21,7 @@ const ASSETS = [
   "./js/selection.js",
   "./js/import-tip.js",
   "./js/stream-play.js",
+  "./js/app-update.js",
 ];
 
 const ASSET_PATHS = new Set(ASSETS.map((path) => new URL(path, self.location).pathname));
@@ -65,6 +66,21 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
       await precache();
+      try {
+        const response = await fetch(new URL("./sw.js", self.location), { cache: "reload" });
+        const publishedAt = response.headers.get("Last-Modified") || "";
+        if (publishedAt) {
+          const cache = await caches.open(CACHE);
+          await cache.put(
+            "./app-update.json",
+            new Response(JSON.stringify({ version: CACHE, publishedAt }), {
+              headers: { "Content-Type": "application/json" },
+            })
+          );
+        }
+      } catch {
+        /* 没有发布时间就不编一条打开时刻 */
+      }
       await self.skipWaiting();
     })()
   );
