@@ -387,9 +387,10 @@ describe("大文件导出流式解密", () => {
     assert.match(saveFn, /link\.download/);
     assert.equal(/navigator\.share/.test(saveFn), false);
     assert.equal(/target\s*=\s*["']_blank["']/.test(saveFn), false);
-    assert.equal(/createElement\(["']iframe["']\)/.test(saveFn), false);
+    const blobBranch = saveFn.slice(saveFn.indexOf("if (!sess.plainFile)"));
+    assert.equal(/createElement\(\s*["']iframe["']\s*\)/.test(blobBranch), false);
     assert.match(sw, /export-download/);
-    assert.match(sw, /gitbb-v22/);
+    assert.match(sw, /gitbb-v23/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     const namedPath = exportDownloadPath("tmp", "tok", "假期.mp4");
     assert.match(namedPath, /export-download\/tmp\//);
@@ -582,7 +583,7 @@ describe("大文件导出流式解密", () => {
 
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v22/);
+    assert.match(sw, /gitbb-v23/);
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
     assert.match(app, /startLargeExportStream/);
@@ -645,7 +646,7 @@ describe("大文件导出流式解密", () => {
 
   it("SW waitUntil 等待流结束，abort 发送 end cancelled", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v22/);
+    assert.match(sw, /gitbb-v23/);
     const exportFn = sw.slice(
       sw.indexOf("async function handleExportDownload"),
       sw.indexOf('self.addEventListener("message"')
@@ -807,7 +808,8 @@ describe("大文件导出流式解密", () => {
     assert.match(saveFn, /exportLargeDownloadMime/);
     assert.equal(/navigator\.share/.test(saveFn), false);
     assert.equal(/target\s*=\s*["']_blank["']/.test(saveFn), false);
-    assert.equal(/createElement\(["']iframe["']\)/.test(saveFn), false);
+    const blobOnly = saveFn.slice(saveFn.indexOf("if (!sess.plainFile)"));
+    assert.equal(/createElement\(\s*["']iframe["']\s*\)/.test(blobOnly), false);
     assert.match(saveFn, /streamDownload/);
     assert.match(saveFn, /exportDownloadPath/);
     const streamBranch = saveFn.slice(saveFn.indexOf("streamDownload"), saveFn.indexOf("plainFile"));
@@ -949,6 +951,18 @@ describe("大文件导出流式解密", () => {
       }),
       false
     );
+
+    const saveFn = extractTopLevelFunction(app, "confirmLargeExportShare");
+    const streamBranch = saveFn.slice(saveFn.indexOf("if (sess.streamDownload)"), saveFn.indexOf("if (!sess.plainFile)"));
+    assert.match(streamBranch, /exportDownloadPath/);
+    assert.match(streamBranch, /ensureExportDownloadFrame/);
+    assert.match(streamBranch, /frame\.src\s*=\s*href/);
+    assert.equal(/link\.click\(\)/.test(streamBranch), false);
+    assert.equal(/location\.(href|assign|replace)/.test(streamBranch), false);
+    assert.equal(/target\s*=\s*["']_blank["']/.test(streamBranch), false);
+    const frameFn = extractTopLevelFunction(app, "ensureExportDownloadFrame");
+    assert.match(frameFn, /gitbb-export-frame/);
+    assert.match(frameFn, /createElement\(\s*["']iframe["']\s*\)/);
 
     for (const gb of [5, 6]) {
       const plainSize = gb * 1024 * 1024 * 1024;
@@ -1199,7 +1213,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v22/);
+    assert.match(sw, /gitbb-v23/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);

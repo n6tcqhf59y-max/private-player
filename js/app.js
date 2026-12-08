@@ -1700,11 +1700,31 @@ function releaseDownloadUrls(urls) {
 }
 
 /**
+ * 超过 4GiB 的下载地址在主屏幕应用的 scope 里。
+ * 在当前窗口打开它会把 gitbb 这一个页面换掉，内存里的密钥跟着没了，
+ * 再进来就是锁屏。下载改在隐藏框架里发起，顶层页面留在原地。
+ * 不用 target=_blank：同站链接在主屏幕里仍会占住当前窗口。
+ */
+function ensureExportDownloadFrame() {
+  const existing = state.exportStreamFrame;
+  if (existing?.isConnected) return existing;
+  const frame = document.createElement("iframe");
+  frame.name = "gitbb-export-frame";
+  frame.title = "";
+  frame.setAttribute("aria-hidden", "true");
+  // 不用 hidden / display:none，否则有的浏览器不会去拉这个地址。
+  frame.style.cssText = "position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;border:0;pointer-events:none";
+  document.body.append(frame);
+  state.exportStreamFrame = frame;
+  return frame;
+}
+
+/**
  * 大文件不走 Web Share。
  * iPhone 对超过 32MB 的 video/* 调用 navigator.share 会把明文拷进内存并杀掉页面，
  * 或者打开视频预览，把「在百度网盘打开」放在「存储到文件」前面。
  * 明文已经在 OPFS 上。slice 只改类型，不复制字节。点击必须同步，所以 File 在解密结束时已经取好。
- * 不用 target=_blank，也不用 iframe，避免再打开关不掉的预览页。
+ * 不超过 4GiB 的用 Blob URL 下载，不打开新窗口。
  */
 async function confirmLargeExportShare() {
   const sess = state.exportStream;
@@ -1716,20 +1736,13 @@ async function confirmLargeExportShare() {
     }
     // 超过 4GiB 不把整份明文放进 Blob URL，也不走 Web Share。用户这次点击才开始按需解密下载。
     const href = exportDownloadPath(sess.sid, sess.token, sess.fileName);
-    const link = document.createElement("a");
-    link.href = href;
-    link.download = sess.fileName || "export.bin";
-    link.rel = "noopener";
-    link.className = "export-download-link";
-    document.body.append(link);
+    const frame = ensureExportDownloadFrame();
     try {
-      link.click();
+      frame.src = href;
     } catch {
-      link.remove();
       toast("系统没能开始保存。加密副本仍留在库里。");
       return;
     }
-    link.remove();
     sess.userSaveRequested = true;
     const sid = sess.sid;
     applyExportStreamEvent({ type: "start", at: Date.now() });
