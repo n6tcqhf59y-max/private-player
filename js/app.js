@@ -135,6 +135,8 @@ import {
   randomToken16,
   shouldShareExportFiles,
   shouldDeleteEncryptedCopyAfterHandoff,
+  exportDownloadCoversFile,
+  takeExportRequest,
   exportSavePanelNote,
   exportDownloadPath,
   exportLargeDownloadMime,
@@ -1431,9 +1433,6 @@ function startPlainExport(items) {
           if (!state.exportBatch?.ids?.length) return;
           const larges = resolved.filter(isLargeExportItem);
           const smalls = resolved.filter((item) => !isLargeExportItem(item));
-          // #region agent log
-          fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'CDE',location:'js/app.js:startPlainExport',message:'export batch split',data:{count:resolved.length,largeCount:larges.length,smallCount:smalls.length,sizes:resolved.map((item)=>Number(item.size)||0),over32:resolved.map((item)=>(Number(item.size)||0)>EXPORT_SHARE_MAX_BYTES)},timestamp:Date.now()})}).catch(()=>{});
-          // #endregion
           if (larges.length) {
             // 任何 >32MiB 都走按需直出；混选时先逐个导大文件，再导小文件。
             state.exportBatch = {
@@ -1518,9 +1517,6 @@ async function decryptExportBatch() {
   }
   // iPhone 的一次分享接不住多个视频，canShare 对空文件会误报可以。多个文件改为逐个保存。
   const mode = chooseExportBundle(items.length, false);
-  // #region agent log
-  fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'C',location:'js/app.js:decryptExportBatch',message:'small export mode',data:{count:items.length,mode,sizes:items.map((item)=>Number(item.size)||0)},timestamp:Date.now()})}).catch(()=>{});
-  // #endregion
   state.exportGen += 1;
   const gen = state.exportGen;
   state.plainExport = {
@@ -1817,9 +1813,6 @@ async function confirmLargeExportShare() {
   const sess = state.exportStream;
   if (!sess || sess.state !== "ready") return;
   if (sess.streamDownload) {
-    // #region agent log
-    fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'B',location:'js/app.js:confirmLargeExportShare',message:'stream save click',data:{plainSize:Number(sess.plainSize)||0,hasController:Boolean(navigator.serviceWorker?.controller),batchLeft:Array.isArray(state.exportBatch?.ids)?state.exportBatch.ids.length-(Number(state.exportBatch.index)||0):0},timestamp:Date.now()})}).catch(()=>{});
-    // #endregion
     if (!navigator.serviceWorker?.controller) {
       toast(exportFailText("no-controller"));
       return;
@@ -1857,9 +1850,6 @@ async function confirmLargeExportShare() {
     return;
   }
   if (!sess.plainFile) return;
-  // #region agent log
-  fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'AE',location:'js/app.js:confirmLargeExportShare',message:'memory save click',data:{plainSize:Number(sess.plainSize)||0,fileSize:Number(sess.plainFile.size)||0,more:typeof hasMoreExportBatch==='function'?hasMoreExportBatch():null},timestamp:Date.now()})}).catch(()=>{});
-  // #endregion
   if (shouldShareExportFiles([sess.plainFile])) {
     toast("这个文件没有按大文件保存，请重试");
     return;
@@ -2205,11 +2195,19 @@ function onExportRangeMessage(event) {
   run();
 }
 
+function noteExportRequest(sess, requestId) {
+  const next = takeExportRequest(sess?.exportRequestId, requestId);
+  if (!next.accept) return false;
+  if (sess) sess.exportRequestId = next.id;
+  return true;
+}
+
 function onExportProgressMessage(event) {
   const data = event.data;
   if (!data || data.type !== MSG_EXPORT_PROGRESS) return;
   const sess = state.exportStream;
   if (!sess || sess.sid !== data.sid || sess.token !== data.token) return;
+  if (!noteExportRequest(sess, data.requestId)) return;
   clearExportHandoffWait(sess);
   const at = Number(data.at) || Date.now();
   const sent = Number(data.sent) || 0;
@@ -2340,10 +2338,17 @@ function onExportEndMessage(event) {
   if (!data || data.type !== MSG_EXPORT_END) return;
   const sess = state.exportStream;
   if (!sess || sess.sid !== data.sid || sess.token !== data.token) return;
+  if (!noteExportRequest(sess, data.requestId)) return;
   const outcome = data.outcome || "complete";
-  // #region agent log
-  fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'B',location:'js/app.js:onExportEndMessage',message:'stream end',data:{outcome,sent:Number(data.sent)||0,plainSize:Number(sess.plainSize)||0,userSave:Boolean(sess.userSaveRequested),streamDownload:Boolean(sess.streamDownload)},timestamp:Date.now()})}).catch(()=>{});
-  // #endregion
+  const reported = data.sent != null ? Number(data.sent) || 0 : Number(sess.sentBytes) || 0;
+  const full = outcome === "complete" && exportDownloadCoversFile(sess.plainSize, reported);
+  // 短 Range 只交回那一段。不要把它当成整份传完，也不要因此删库或显示失败。
+  if (outcome === "partial" || (outcome === "complete" && !full)) {
+    clearExportHandoffWait(sess);
+    applyExportStreamEvent({ type: "progress", sent: reported, at: Date.now() });
+    if (state.exportStream?.sid === sess.sid && !state.exportStream.sheetHidden) renderExportStreamSheet();
+    return;
+  }
   if (
     (outcome === "cancelled" || outcome === "error") &&
     sess.streamDownload &&
@@ -2364,9 +2369,9 @@ function onExportEndMessage(event) {
   });
   const finished = state.exportStream;
   const advanceAfter = Boolean(
-    finished?.streamDownload && finished.userSaveRequested && outcome === "complete" && hasMoreExportBatch()
+    finished?.streamDownload && finished.userSaveRequested && full && hasMoreExportBatch()
   );
-  if (finished?.streamDownload && finished.userSaveRequested && outcome === "complete") {
+  if (finished?.streamDownload && finished.userSaveRequested && full) {
     finished.saveConfirmed = true;
     removeTransferredLargeExport(finished, {
       streamDownload: true,
@@ -2400,6 +2405,7 @@ function onExportDownloadStarted(event) {
   if (!sess) return;
   if (data.sid && sess.sid !== data.sid) return;
   if (data.token && sess.token !== data.token) return;
+  if (!noteExportRequest(sess, data.requestId)) return;
   clearExportHandoffWait(sess);
   if (state.exportStreamTimers?.start) {
     clearTimeout(state.exportStreamTimers.start);
@@ -2528,11 +2534,8 @@ async function startLargeExportStream(item) {
     }, EXPORT_SESSION_HARD_CAP_MS),
   };
 
-  // 不超过内存上限的大文件整段解密后用本机链接保存。
-  // 再大的才走服务线程。iPhone 对那种下载会先发短 Range，以前因此提示「请重新保存」。
-  // #region agent log
-  fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'ABDE',location:'js/app.js:startLargeExportStream',message:'large branch',data:{size:Number(header.originalSize)||0,memory:header.originalSize<=DECRYPT_BLOB_MAX_BYTES,shareMax:EXPORT_SHARE_MAX_BYTES,memoryMax:DECRYPT_BLOB_MAX_BYTES},timestamp:Date.now()})}).catch(()=>{});
-  // #endregion
+  // 不超过内存上限的大文件整段解密后用本机链接保存。判断用文件头里的原始大小，不用资料库里的 size。
+  // 再大的走服务线程。iPhone 会先发短 Range，只回那一段，整份到齐才算传完。
   if (header.originalSize <= DECRYPT_BLOB_MAX_BYTES) {
     beginBusy();
     try {
@@ -2556,10 +2559,7 @@ async function startLargeExportStream(item) {
         state.exportStream.downloadStarted = false;
         renderExportStreamSheet();
       }
-    } catch (err) {
-      // #region agent log
-      fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'A',location:'js/app.js:startLargeExportStream',message:'memory decrypt failed',data:{code:err?.code||null,name:err?.name||null,size:Number(header.originalSize)||0},timestamp:Date.now()})}).catch(()=>{});
-      // #endregion
+    } catch {
       if (state.exportStream && state.exportStream.sid === sid) {
         applyExportStreamEvent({ type: "fail", failReason: "decrypt-fail", at: Date.now() });
         state.exportStream.sheetHidden = false;
@@ -2660,9 +2660,6 @@ async function handoffPlainExport(gen) {
     }
   } catch (err) {
     failed = err;
-    // #region agent log
-    fetch('http://127.0.0.1:7328/ingest/4fe13065-37ea-44ad-9f04-52ad8b708800',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'53cc8d'},body:JSON.stringify({sessionId:'53cc8d',hypothesisId:'C',location:'js/app.js:handoffPlainExport',message:'share or download threw',data:{name:err?.name||null,mode:exp.mode,fileCount:files.length,sizes:files.map((file)=>Number(file.size)||0)},timestamp:Date.now()})}).catch(()=>{});
-    // #endregion
   }
   exp.sharing = false;
   const releaseShareGuard = () => {

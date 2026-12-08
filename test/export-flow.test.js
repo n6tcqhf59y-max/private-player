@@ -16,7 +16,6 @@ import {
   parsePvidHeader,
   encodePvidHeader,
   DECRYPT_BLOB_MAX_BYTES,
-  CHUNK_SIZE,
   PVID_VERSION,
   unlockVault,
 } from "../js/crypto.js";
@@ -58,6 +57,8 @@ import {
   shouldDeleteEncryptedCopyAfterHandoff,
   exportSavePanelNote,
   exportDownloadPath,
+  exportDownloadCoversFile,
+  takeExportRequest,
   exportSkipsFullPlaintext,
   exportNavigationStoresPlaintext,
   EXPORT_FULL_PLAIN_MAX_BYTES,
@@ -67,6 +68,7 @@ import {
 } from "../js/export.js";
 import {
   exportByteRange,
+  planExportByteResponse,
   exportWindows,
   nextExportWindow,
   pvidChunkLayout,
@@ -413,7 +415,7 @@ describe("大文件导出流式解密", () => {
     const blobBranch = saveFn.slice(saveFn.indexOf("if (!sess.plainFile)"));
     assert.equal(/createElement\(\s*["']iframe["']\s*\)/.test(blobBranch), false);
     assert.match(sw, /export-download/);
-    assert.match(sw, /gitbb-v33/);
+    assert.match(sw, /gitbb-v34/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     const namedPath = exportDownloadPath("tmp", "tok", "假期.mp4");
     assert.match(namedPath, /export-download\/tmp\//);
@@ -606,7 +608,7 @@ describe("大文件导出流式解密", () => {
 
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v33/);
+    assert.match(sw, /gitbb-v34/);
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
     assert.match(app, /startLargeExportStream/);
@@ -670,7 +672,7 @@ describe("大文件导出流式解密", () => {
 
   it("SW waitUntil 等待流结束，abort 发送 end cancelled", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v33/);
+    assert.match(sw, /gitbb-v34/);
     const exportFn = sw.slice(
       sw.indexOf("async function handleExportDownload"),
       sw.indexOf('self.addEventListener("message"')
@@ -1000,8 +1002,10 @@ describe("大文件导出流式解密", () => {
       readRoot("sw.js").indexOf("self.addEventListener(\"message\"")
     );
     assert.equal(/status:\s*204/.test(exportFn), false);
-    assert.equal(/status:\s*416/.test(exportFn), false);
-    assert.match(exportFn, /rangeStart = 0/);
+    assert.match(exportFn, /status:\s*416/);
+    assert.match(exportFn, /parseExportRange/);
+    assert.match(exportFn, /honorRange \? 206 : 200/);
+    assert.doesNotMatch(exportFn, /rangeStart = 0;/);
     assert.match(exportFn, /Content-Disposition/);
     assert.match(exportFn, /contentDispositionAttachment/);
     assert.match(exportFn, /askAnyWindowClient/);
@@ -1061,6 +1065,73 @@ describe("大文件导出流式解密", () => {
       () => decryptPvidBlob({}, blob),
       (err) => err?.code === "TOO_LARGE"
     );
+  });
+
+  it("约 700MB 走流式分段，短 Range 不算传完，旧请求的取消不能盖住新请求", () => {
+    const plainSize = 700 * 1024 * 1024;
+    assert.ok(plainSize > EXPORT_SHARE_MAX_BYTES);
+    assert.ok(plainSize > DECRYPT_BLOB_MAX_BYTES);
+    const header = encodePvidHeader(plainSize);
+    assert.equal(parsePvidHeader(header).originalSize, plainSize);
+
+    const probe = planExportByteResponse(plainSize, "bytes=0-1");
+    assert.equal(probe.status, 206);
+    assert.equal(probe.contentLength, 2);
+    assert.equal(probe.partial, true);
+    assert.equal(probe.coversAll, false);
+    assert.equal(exportDownloadCoversFile(plainSize, probe.contentLength), false);
+
+    const whole = planExportByteResponse(plainSize, "");
+    assert.equal(whole.status, 200);
+    assert.equal(whole.contentLength, plainSize);
+    assert.equal(whole.coversAll, true);
+    assert.equal(whole.partial, false);
+    assert.equal(exportDownloadCoversFile(plainSize, whole.contentLength), true);
+
+    const open = planExportByteResponse(plainSize, "bytes=0-");
+    assert.equal(open.status, 206);
+    assert.equal(open.coversAll, true);
+    assert.equal(open.partial, false);
+
+    const tail = planExportByteResponse(plainSize, "bytes=2-");
+    assert.equal(tail.status, 206);
+    assert.equal(tail.start, 2);
+    assert.equal(tail.coversAll, false);
+    assert.equal(planExportByteResponse(plainSize, "bytes=").status, 416);
+
+    const first = takeExportRequest(null, 1);
+    assert.equal(first.accept, true);
+    const newer = takeExportRequest(first.id, 2);
+    assert.equal(newer.accept, true);
+    const stale = takeExportRequest(newer.id, 1);
+    assert.equal(stale.accept, false);
+    assert.equal(stale.id, 2);
+    assert.equal(takeExportRequest(2, null).accept, true);
+
+    const app = readRoot("js/app.js");
+    const sw = readRoot("sw.js");
+    assert.equal(app.includes("127.0.0.1:7328"), false);
+    assert.equal(app.includes("#region agent log"), false);
+    const startFn = app.slice(
+      app.indexOf("async function startLargeExportStream"),
+      app.indexOf("async function filesForHandoff")
+    );
+    assert.match(startFn, /header\.originalSize <= DECRYPT_BLOB_MAX_BYTES/);
+    assert.doesNotMatch(startFn, /item\.size <= DECRYPT_BLOB_MAX_BYTES/);
+    assert.match(startFn, /streamDownload = true/);
+    const endFn = extractTopLevelFunction(app, "onExportEndMessage");
+    assert.match(endFn, /outcome === "partial"/);
+    assert.match(endFn, /exportDownloadCoversFile/);
+    assert.match(endFn, /noteExportRequest/);
+    const swExport = sw.slice(
+      sw.indexOf("async function handleExportDownload"),
+      sw.indexOf('self.addEventListener("message"')
+    );
+    assert.match(swExport, /noteExportCoverage/);
+    assert.match(swExport, /"partial"/);
+    assert.match(swExport, /activeExportStreams\.get\(sid\) === record/);
+    assert.match(swExport, /requestId/);
+    assert.match(sw, /gitbb-v34/);
   });
 
 
@@ -1300,7 +1371,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v33/);
+    assert.match(sw, /gitbb-v34/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);

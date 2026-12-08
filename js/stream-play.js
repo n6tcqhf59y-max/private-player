@@ -104,6 +104,66 @@ export function exportByteRange(total, rangeHeader) {
   return { start, end };
 }
 
+/**
+ * 导出下载该怎么回。
+ * 没有 Range：200，整份。
+ * 有 Range：206，只含请求的那段，并带上文件总长度。
+ * 短探针（如 bytes=0-1）coversAll 为 false，不能当成整份传完。
+ */
+export function planExportByteResponse(plainSize, rangeHeader) {
+  const total = Number(plainSize);
+  if (!Number.isFinite(total) || total < 0) {
+    return {
+      status: 416,
+      start: 0,
+      endExclusive: 0,
+      contentLength: 0,
+      coversAll: false,
+      partial: false,
+    };
+  }
+  const header = rangeHeader == null ? "" : String(rangeHeader).trim();
+  if (total === 0) {
+    return {
+      status: 200,
+      start: 0,
+      endExclusive: 0,
+      contentLength: 0,
+      coversAll: true,
+      partial: false,
+      endInclusive: -1,
+      total: 0,
+    };
+  }
+  const parsed = exportByteRange(total, header);
+  if (parsed.unsatisfiable) {
+    return {
+      status: 416,
+      start: 0,
+      endExclusive: 0,
+      contentLength: 0,
+      coversAll: false,
+      partial: false,
+    };
+  }
+  const start = parsed.start;
+  const endInclusive = parsed.end;
+  const endExclusive = endInclusive + 1;
+  const contentLength = Math.max(0, endExclusive - start);
+  const coversAll = start === 0 && endExclusive >= total;
+  const partial = Boolean(header) && !coversAll;
+  return {
+    status: header ? 206 : 200,
+    start,
+    endExclusive,
+    endInclusive,
+    contentLength,
+    coversAll,
+    partial,
+    total,
+  };
+}
+
 /** 把 [0, total) 切成 windowBytes 大小的半开区间列表。 */
 export function exportWindows(total, windowBytes) {
   const size = Number(total);

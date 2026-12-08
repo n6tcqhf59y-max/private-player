@@ -1,6 +1,6 @@
 /* 只缓存程序文件，绝不缓存用户文件。 */
 
-const CACHE = "gitbb-v33";
+const CACHE = "gitbb-v34";
 const ASSETS = [
   "./",
   "./index.html",
@@ -119,8 +119,23 @@ const EXPORT_PULL_TIMEOUT_MS = 600_000;
 const EXPORT_PULL_RETRY = 2;
 const EXPORT_PROGRESS_INTERVAL_MS = 500;
 
-/** sid -> { controller, sent, total, token, clientId, aborting } */
+/** sid -> { controller, sent, total, token, clientId, aborting, requestId } */
 const activeExportStreams = new Map();
+/** sid+token -> 已经连续覆盖到的明文字节（不含）。短探针和后续分段拼在一起。 */
+const exportCoveredThrough = new Map();
+let exportRequestSerial = 0;
+
+function noteExportCoverage(sid, token, start, endExclusive, plainSize) {
+  const key = `${sid}\n${token}`;
+  const prev = exportCoveredThrough.get(key) || 0;
+  const from = Number(start) || 0;
+  const to = Number(endExclusive) || 0;
+  if (from > prev) return prev;
+  const next = Math.max(prev, to);
+  if (next >= plainSize) exportCoveredThrough.delete(key);
+  else exportCoveredThrough.set(key, next);
+  return next;
+}
 
 function playMediaId(url) {
   const marker = "/play-media/";
@@ -374,22 +389,41 @@ async function handleExportDownload(event, url) {
   const plainSize = Number(reply.plainSize) || 0;
   const fileName = reply.fileName || "export.bin";
   const mime = reply.mime || "application/octet-stream";
-  // iPhone 保存时常常先要一个很短的 Range。只返回那一段会让下载失败，或让页面以为已经传完。
-  // 导出始终交整份文件。
-  const rangeStart = 0;
-  const rangeEndExclusive = plainSize;
-  const contentLength = plainSize;
+  // iPhone 保存会先发很短的 Range（常见 bytes=0-1）。
+  // 若用 200 把整份明文（七百兆以上）回给这段，系统会取消下载。
+  // 只回请求的那一段，并在 Content-Range 里写上总长度。这段结束不是整份传完。
+  const rangeHeader = event.request.headers.get("range");
+  const range = parseExportRange(plainSize, rangeHeader);
+  if (rangeHeader && !range) {
+    return new Response(null, {
+      status: 416,
+      headers: {
+        "Content-Range": `bytes */${plainSize}`,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+  const rangeStart = !range || range.empty ? 0 : range.start;
+  const rangeEndInclusive = !range || range.empty ? -1 : range.end;
+  const rangeEndExclusive = !range || range.empty ? (range && range.empty ? 0 : plainSize) : rangeEndInclusive + 1;
+  const contentLength = Math.max(0, rangeEndExclusive - rangeStart);
+  const honorRange = Boolean(rangeHeader) && !(range && range.empty);
 
   const headers = {
     "Content-Type": mime,
     "Content-Length": String(contentLength),
     "Content-Disposition": contentDispositionAttachment(fileName),
+    "Accept-Ranges": "bytes",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
   };
+  if (honorRange) {
+    headers["Content-Range"] = `bytes ${rangeStart}-${rangeEndInclusive}/${plainSize}`;
+  }
 
   if (event.request.method === "HEAD") {
-    return new Response(null, { status: 200, headers });
+    return new Response(null, { status: honorRange ? 206 : 200, headers });
   }
 
   let streamController = null;
@@ -402,11 +436,13 @@ async function handleExportDownload(event, url) {
   const donePromise = new Promise((resolve) => {
     resolveDone = resolve;
   });
+  const requestId = ++exportRequestSerial;
   const record = {
     controller: null,
     sent: 0,
     total: contentLength,
     token,
+    requestId,
     clientId: client.id,
     client,
     aborting: false,
@@ -414,16 +450,23 @@ async function handleExportDownload(event, url) {
   };
   activeExportStreams.set(sid, record);
 
+  const finishOutcome = () => {
+    const covered = noteExportCoverage(sid, token, rangeStart, rangeEndExclusive, plainSize);
+    return covered >= plainSize ? "complete" : "partial";
+  };
+
   const endNotify = (outcome, detail) => {
     if (finished) return;
     finished = true;
-    activeExportStreams.delete(sid);
+    if (activeExportStreams.get(sid) === record) activeExportStreams.delete(sid);
+    const reported = outcome === "complete" ? Math.max(rangeStart + sent, plainSize) : rangeStart + sent;
     notifyClient(client, {
       type: "gitbb-export-end",
       sid,
       token,
+      requestId,
       outcome,
-      sent,
+      sent: reported,
       detail: detail || null,
     });
     try {
@@ -442,6 +485,7 @@ async function handleExportDownload(event, url) {
           type: "gitbb-export-download-started",
           sid,
           token,
+          requestId,
           plainSize,
           at: Date.now(),
         });
@@ -458,7 +502,7 @@ async function handleExportDownload(event, url) {
         }
         if (offset >= rangeEndExclusive) {
           controller.close();
-          endNotify("complete");
+          endNotify(finishOutcome());
           return;
         }
         const endExclusive = Math.min(rangeEndExclusive, offset + EXPORT_WINDOW_BYTES);
@@ -479,21 +523,21 @@ async function handleExportDownload(event, url) {
               type: "gitbb-export-progress",
               sid,
               token,
-              sent,
-              total: contentLength,
+              requestId,
+              sent: rangeStart + sent,
+              total: plainSize,
               at: now,
             });
           }
           if (offset >= rangeEndExclusive) {
             controller.close();
-            endNotify("complete");
+            endNotify(finishOutcome());
           }
         } catch (err) {
           if (record.aborting || err?.name === "AbortError") {
             endNotify("cancelled");
             return;
           }
-          activeExportStreams.delete(sid);
           try {
             controller.error(err);
           } catch {
@@ -512,7 +556,7 @@ async function handleExportDownload(event, url) {
 
   event.waitUntil(donePromise);
 
-  return new Response(stream, { status: 200, headers });
+  return new Response(stream, { status: honorRange ? 206 : 200, headers });
 }
 
 self.addEventListener("message", (event) => {
@@ -534,6 +578,7 @@ self.addEventListener("message", (event) => {
         type: "gitbb-export-end",
         sid,
         token,
+        requestId: rec.requestId,
         outcome: "cancelled",
         sent: rec.sent || 0,
         detail: null,

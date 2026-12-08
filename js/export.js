@@ -206,6 +206,28 @@ export function shouldShareExportFiles(files) {
  * 点保存之前的取消、解密失败、锁定、分享没能打开，都不删。
  * 小文件 Web Share（含取消）以及小文件 download-triggered 仍按原规则删除。
  */
+/** 已写出的明文字节盖住整份原文件时，才算这次流式导出完成。短 Range 探针不算。 */
+export function exportDownloadCoversFile(plainSize, sent) {
+  const total = Number(plainSize);
+  const got = Number(sent);
+  if (!Number.isFinite(total) || total < 0) return false;
+  if (!Number.isFinite(got) || got < 0) return false;
+  return got >= total;
+}
+
+/**
+ * 服务线程可能同时有「框架里被取消的那次」和「下载管理器重拉的那次」。
+ * 序号更小的取消或进度不能盖住更新的那次。没有序号的旧消息仍然接受。
+ */
+export function takeExportRequest(currentId, requestId) {
+  if (requestId == null || requestId === "") return { accept: true, id: currentId ?? null };
+  const id = Number(requestId);
+  if (!Number.isFinite(id)) return { accept: true, id: currentId ?? null };
+  const cur = Number(currentId);
+  if (Number.isFinite(cur) && id < cur) return { accept: false, id: cur };
+  return { accept: true, id };
+}
+
 export function shouldDeleteEncryptedCopyAfterHandoff({
   largeDownload = false,
   outcome,
