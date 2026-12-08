@@ -120,6 +120,8 @@ import {
   exportSavePanelNote,
   exportDownloadPath,
   exportLargeDownloadMime,
+  exportSkipsFullPlaintext,
+  byteWindow,
   EXPORT_LARGE_SAVE_TO_FILES_HINT,
   EXPORT_DONE_LABEL,
   chooseExportBundle,
@@ -1706,7 +1708,44 @@ function releaseDownloadUrls(urls) {
  */
 async function confirmLargeExportShare() {
   const sess = state.exportStream;
-  if (!sess || sess.state !== "ready" || !sess.plainFile) return;
+  if (!sess || sess.state !== "ready") return;
+  if (sess.streamDownload) {
+    if (!navigator.serviceWorker?.controller) {
+      toast(exportFailText("no-controller"));
+      return;
+    }
+    // 超过 4GiB 不把整份明文放进 Blob URL，也不走 Web Share。用户这次点击才开始按需解密下载。
+    const href = exportDownloadPath(sess.sid, sess.token, sess.fileName);
+    const link = document.createElement("a");
+    link.href = href;
+    link.download = sess.fileName || "export.bin";
+    link.rel = "noopener";
+    link.className = "export-download-link";
+    document.body.append(link);
+    try {
+      link.click();
+    } catch {
+      link.remove();
+      toast("系统没能开始保存。加密副本仍留在库里。");
+      return;
+    }
+    link.remove();
+    sess.userSaveRequested = true;
+    const sid = sess.sid;
+    applyExportStreamEvent({ type: "start", at: Date.now() });
+    if (!state.exportStreamTimers) state.exportStreamTimers = { start: null, stall: null, hardCap: null };
+    if (state.exportStreamTimers.start) clearTimeout(state.exportStreamTimers.start);
+    state.exportStreamTimers.start = setTimeout(() => {
+      if (!state.exportStream || state.exportStream.sid !== sid) return;
+      if (state.exportStream.downloadStarted || state.exportStream.state !== "starting") return;
+      applyExportStreamEvent({ type: "fail", failReason: "start-timeout", at: Date.now() });
+      state.exportStream.sheetHidden = false;
+      renderExportStreamSheet();
+    }, EXPORT_START_TIMEOUT_MS);
+    if (state.exportStream && state.exportStream.sid === sid) renderExportStreamSheet();
+    return;
+  }
+  if (!sess.plainFile) return;
   if (shouldShareExportFiles([sess.plainFile])) {
     toast("这个文件没有按大文件保存，请重试");
     return;
@@ -2057,8 +2096,22 @@ async function removeTransferredLargeExport(sess = state.exportStream, options =
   const userSave = options.userSave === true;
   if (!sess || sess.libraryRemoved || sess.libraryRemoveStarted) return;
   if (!sess.saveConfirmed && !userSave) return;
-  const outcome = userSave ? "download-triggered" : "share-resolved";
-  if (!shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome, userSave })) return;
+  const streamDownload = options.streamDownload === true;
+  const outcome = streamDownload
+    ? options.outcome || "complete"
+    : userSave
+      ? "download-triggered"
+      : "share-resolved";
+  if (
+    !shouldDeleteEncryptedCopyAfterHandoff({
+      largeDownload: true,
+      outcome,
+      userSave: userSave || Boolean(sess.saveConfirmed),
+      streamDownload,
+    })
+  ) {
+    return;
+  }
   sess.libraryRemoveStarted = true;
   const item =
     (sess.item && sess.item.id ? sess.item : null) ||
@@ -2090,13 +2143,28 @@ function onExportEndMessage(event) {
   if (!data || data.type !== MSG_EXPORT_END) return;
   const sess = state.exportStream;
   if (!sess || sess.sid !== data.sid || sess.token !== data.token) return;
+  const outcome = data.outcome || "complete";
   applyExportStreamEvent({
     type: "end",
-    outcome: data.outcome || "complete",
+    outcome,
     sent: data.sent,
     failReason: data.outcome === "error" ? "sw-gone" : data.outcome === "cancelled" ? "download-cancelled" : null,
     at: Date.now(),
   });
+  const finished = state.exportStream;
+  if (finished?.streamDownload && finished.userSaveRequested && outcome === "complete") {
+    finished.saveConfirmed = true;
+    removeTransferredLargeExport(finished, {
+      streamDownload: true,
+      userSave: true,
+      outcome: "complete",
+    }).then(() => {
+      if (state.exportStream && state.exportStream.sid === finished.sid) {
+        state.exportStream.sheetHidden = false;
+        renderExportStreamSheet();
+      }
+    });
+  }
   if (state.exportStream) state.exportStream.sheetHidden = false;
   if (isExportStreamTerminal(state.exportStream?.state)) {
     releaseExportStreamTransport();
@@ -2104,7 +2172,7 @@ function onExportEndMessage(event) {
     bumpActivity();
   }
   renderExportStreamSheet();
-  // 大文件主路径已改为 OPFS 解密 + Web Share；SW end 仅作兼容，不在此删库。
+  // 超过 4GiB 的下载在 complete 且用户已点保存之后才删库；取消或没开始都不删。
 }
 
 function onExportDownloadStarted(event) {
@@ -2118,7 +2186,11 @@ function onExportDownloadStarted(event) {
     clearTimeout(state.exportStreamTimers.start);
     state.exportStreamTimers.start = null;
   }
+  sess.downloadStarted = true;
   applyExportStreamEvent({ type: "started", at: Number(data.at) || Date.now() });
+  if (state.exportStream && state.exportStream.sid === sess.sid) {
+    state.exportStream.downloadStarted = true;
+  }
   if (!sess.sheetHidden) renderExportStreamSheet();
 }
 
@@ -2230,6 +2302,27 @@ async function startLargeExportStream(item) {
       cancelExportStream("sw-gone");
     }, EXPORT_SESSION_HARD_CAP_MS),
   };
+
+  if (exportSkipsFullPlaintext(header.originalSize)) {
+    // 5GB、6GB 超过 WebKit 4GiB 整文件读取上限。先写一份明文会在「保存到文件」出现前失败。
+    if (!navigator.serviceWorker?.controller) {
+      applyExportStreamEvent({ type: "fail", failReason: "no-controller", at: Date.now() });
+      if (state.exportStream && state.exportStream.sid === sid) {
+        state.exportStream.sheetHidden = false;
+        releaseExportStreamTransport();
+        renderExportStreamSheet();
+      }
+      return;
+    }
+    state.exportStream.streamDownload = true;
+    state.exportStream.mime = exportLargeDownloadMime();
+    applyExportStreamEvent({ type: "ready", sent: 0, at: Date.now() });
+    if (!state.exportStream || state.exportStream.sid !== sid) return;
+    state.exportStream.sheetHidden = false;
+    state.exportStream.downloadStarted = false;
+    renderExportStreamSheet();
+    return;
+  }
 
   try {
     await writeExportPlain(
@@ -3472,9 +3565,8 @@ async function createSyntheticVideo() {
     const fake = {
       size,
       slice(start, end) {
-        const a = Math.max(0, start | 0);
-        const b = Math.min(size, end == null ? size : end | 0);
-        const bytes = syntheticPlainBytes(a, Math.max(0, b - a), chunkSize);
+        const span = byteWindow(start, end, size);
+        const bytes = syntheticPlainBytes(span.start, Math.max(0, span.end - span.start), chunkSize);
         return {
           arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
         };

@@ -55,6 +55,29 @@ const PRESENTED = new Set(["share-resolved", "share-aborted", "download-triggere
 /** 超过此大小不用 Web Share，以免 iOS 把整段明文拷进内存杀页。 */
 export const EXPORT_SHARE_MAX_BYTES = 32 * 1024 * 1024;
 
+/**
+ * WebKit 对单文件 ≥ 4GiB 的整文件读取会失败（file.stream / FileReaderLoader）。
+ * 再先写出一份同样大的明文，5GB、6GB 会在「保存到文件」出现之前失败。
+ * 不超过这个大小的大文件仍可先落到 OPFS 再下载。
+ */
+export const EXPORT_FULL_PLAIN_MAX_BYTES = 2 ** 32 - 1;
+
+export function exportSkipsFullPlaintext(size) {
+  return (Number(size) || 0) > EXPORT_FULL_PLAIN_MAX_BYTES;
+}
+
+/** 半开区间 [start, end)，不用 ToInt32（`| 0` 会把 5GB、6GB 的偏移折回 2GB 以内）。 */
+export function byteWindow(start, end, size) {
+  const total = Math.max(0, Number(size) || 0);
+  let from = Number(start);
+  if (!Number.isFinite(from) || from < 0) from = 0;
+  if (from > total) from = total;
+  let to = end == null ? total : Number(end);
+  if (!Number.isFinite(to) || to < from) to = from;
+  if (to > total) to = total;
+  return { start: from, end: to };
+}
+
 /** 大文件同源流式下载路径。id 现为会话 sid（按需解密直出），旧版曾用 tempPlainId。
  * 第三段必须带真实扩展名（如 .mp4）：iOS 对无扩展名导航常把保存名改成「原名.mp4.html」并打开不可关闭的 HTML 预览。 */
 export function exportDownloadPath(tempId, token, fileName) {
@@ -173,8 +196,10 @@ export function shouldDeleteEncryptedCopyAfterHandoff({
   largeDownload = false,
   outcome,
   userSave = false,
+  streamDownload = false,
 } = {}) {
   if (largeDownload) {
+    if (streamDownload) return Boolean(userSave) && outcome === "complete";
     if (outcome === "share-resolved") return true;
     if (userSave && outcome === "download-triggered") return true;
     return false;
@@ -652,7 +677,10 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
   const pct = total > 0 ? Math.min(100, Math.floor((sent / total) * 100)) : 0;
   const lines = [];
   const state = session?.state || "preflight";
-  if (state === "starting") {
+  if (state === "starting" && session?.streamDownload) {
+    lines.push("下载已经开始。只解密正在读取的字节，不会把整段明文放进内存。");
+    lines.push("若系统还没开始读，加密副本仍留在库里。请留在本应用直到下载结束。");
+  } else if (state === "starting") {
     lines.push("正在本机解密。完成后请点「保存到文件」，系统会下载到「文件」。");
     lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
     if (!wakeLockOk) {
@@ -668,14 +696,22 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
       const eta = formatExportEta(session.etaSec);
       lines.push(`解密中。预计还需${eta}（会随实际速度变化）。`);
     }
-    lines.push("解密完成后请点「保存到文件」。");
-    lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
+    if (session?.streamDownload) {
+      lines.push("系统读到哪里就解密到哪里。请在系统里选「存储到文件」。");
+    } else {
+      lines.push("解密完成后请点「保存到文件」。");
+      lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
+    }
     if (!wakeLockOk) {
       lines.push("若常自动锁屏，可临时把系统自动锁定设为永不。");
     }
   } else if (state === "stalled") {
     lines.push(`正在解密 ${formatBytesSafe(sent)} / ${formatBytesSafe(total)}（${pct}%）`);
     lines.push("解密好像停住了。");
+  } else if (state === "ready" && session?.streamDownload && !session?.downloadStarted) {
+    lines.push("这个视频超过 4GB，不会先解密出整份明文，也不会用系统分享。");
+    lines.push("请点「保存到文件」。下载开始后只解密正在读取的部分，再交给系统保存。");
+    lines.push("下载真正开始之前取消，加密副本不会移除。");
   } else if (state === "ready") {
     lines.push(`解密已完成（${formatBytesSafe(total)}）。`);
     if (session?.libraryRemoved) {

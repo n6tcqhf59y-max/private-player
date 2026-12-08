@@ -7,8 +7,10 @@ import {
   createVaultRecord,
   decryptChunked,
   decryptPvidBlob,
+  decryptPvidRange,
   decryptPvidToWritable,
   encryptBlobChunked,
+  encryptChunk,
   encryptChunked,
   importDEK,
   parsePvidHeader,
@@ -56,6 +58,9 @@ import {
   shouldDeleteEncryptedCopyAfterHandoff,
   exportSavePanelNote,
   exportDownloadPath,
+  exportSkipsFullPlaintext,
+  EXPORT_FULL_PLAIN_MAX_BYTES,
+  byteWindow,
   MSG_EXPORT_OPEN,
   MSG_EXPORT_RANGE,
 } from "../js/export.js";
@@ -63,8 +68,8 @@ import {
   exportByteRange,
   exportWindows,
   nextExportWindow,
+  pvidChunkLayout,
 } from "../js/stream-play.js";
-
 const root = new URL("..", import.meta.url);
 
 function readRoot(path) {
@@ -384,7 +389,7 @@ describe("大文件导出流式解密", () => {
     assert.equal(/target\s*=\s*["']_blank["']/.test(saveFn), false);
     assert.equal(/createElement\(["']iframe["']\)/.test(saveFn), false);
     assert.match(sw, /export-download/);
-    assert.match(sw, /gitbb-v21/);
+    assert.match(sw, /gitbb-v22/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     const namedPath = exportDownloadPath("tmp", "tok", "假期.mp4");
     assert.match(namedPath, /export-download\/tmp\//);
@@ -577,7 +582,7 @@ describe("大文件导出流式解密", () => {
 
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v21/);
+    assert.match(sw, /gitbb-v22/);
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
     assert.match(app, /startLargeExportStream/);
@@ -640,7 +645,7 @@ describe("大文件导出流式解密", () => {
 
   it("SW waitUntil 等待流结束，abort 发送 end cancelled", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v21/);
+    assert.match(sw, /gitbb-v22/);
     const exportFn = sw.slice(
       sw.indexOf("async function handleExportDownload"),
       sw.indexOf('self.addEventListener("message"')
@@ -803,7 +808,11 @@ describe("大文件导出流式解密", () => {
     assert.equal(/navigator\.share/.test(saveFn), false);
     assert.equal(/target\s*=\s*["']_blank["']/.test(saveFn), false);
     assert.equal(/createElement\(["']iframe["']\)/.test(saveFn), false);
-    assert.equal(/exportDownloadPath/.test(saveFn), false);
+    assert.match(saveFn, /streamDownload/);
+    assert.match(saveFn, /exportDownloadPath/);
+    const streamBranch = saveFn.slice(saveFn.indexOf("streamDownload"), saveFn.indexOf("plainFile"));
+    assert.match(streamBranch, /exportDownloadPath/);
+    assert.equal(/createObjectURL|removeTransferredLargeExport|navigator\.share/.test(streamBranch), false);
 
     assert.match(app, /function restoreExportStreamSheetIfNeeded/);
     const restoreFn = extractTopLevelFunction(app, "restoreExportStreamSheetIfNeeded");
@@ -871,6 +880,119 @@ describe("大文件导出流式解密", () => {
       { wakeLockOk: true }
     );
     assert.ok(streaming.lines.some((line) => line.includes("存储到文件") || line.includes("解密")));
+  });
+
+  it("5GB 与 6GB 不先整段解密，点「保存到文件」后才按读取的字节下载", async () => {
+    assert.equal(EXPORT_FULL_PLAIN_MAX_BYTES, 2 ** 32 - 1);
+    assert.equal(exportSkipsFullPlaintext(5 * 1024 * 1024 * 1024), true);
+    assert.equal(exportSkipsFullPlaintext(6 * 1024 * 1024 * 1024), true);
+    assert.equal(exportSkipsFullPlaintext(EXPORT_FULL_PLAIN_MAX_BYTES), false);
+    assert.equal(exportSkipsFullPlaintext(EXPORT_SHARE_MAX_BYTES + 1), false);
+
+    const five = 5 * 1024 * 1024 * 1024;
+    const six = 6 * 1024 * 1024 * 1024;
+    const windowed = byteWindow(five, five + 1024, six);
+    assert.equal(windowed.start, five);
+    assert.equal(windowed.end, five + 1024);
+    assert.notEqual(five | 0, five);
+
+    const app = readRoot("js/app.js");
+    const startFn = app.slice(
+      app.indexOf("async function startLargeExportStream"),
+      app.indexOf("async function filesForHandoff")
+    );
+    const guardAt = startFn.indexOf("exportSkipsFullPlaintext");
+    const writeAt = startFn.indexOf("writeExportPlain");
+    assert.ok(guardAt >= 0 && writeAt > guardAt);
+    const oversize = startFn.slice(guardAt, writeAt);
+    assert.match(oversize, /streamDownload\s*=\s*true/);
+    assert.match(oversize, /type:\s*"ready"/);
+    assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(oversize), false);
+    const synth = extractTopLevelFunction(app, "createSyntheticVideo");
+    assert.match(synth, /byteWindow\(/);
+    assert.equal(/\|\s*0/.test(synth), false);
+
+    const ready = exportStreamStatusLines({
+      state: "ready",
+      plainSize: five,
+      sentBytes: 0,
+      streamDownload: true,
+    });
+    assert.equal(ready.title, "请保存到文件");
+    assert.ok(ready.lines.some((line) => line.includes("保存到文件")));
+    assert.equal(ready.lines.some((line) => line.includes("解密已完成")), false);
+
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({
+        largeDownload: true,
+        streamDownload: true,
+        userSave: true,
+        outcome: "download-triggered",
+      }),
+      false
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({
+        largeDownload: true,
+        streamDownload: true,
+        userSave: true,
+        outcome: "complete",
+      }),
+      true
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({
+        largeDownload: true,
+        streamDownload: true,
+        userSave: false,
+        outcome: "complete",
+      }),
+      false
+    );
+
+    for (const gb of [5, 6]) {
+      const plainSize = gb * 1024 * 1024 * 1024;
+      const chunkSize = 1024 * 1024;
+      const index = Math.floor((plainSize - 100) / chunkSize);
+      const layout = pvidChunkLayout(plainSize, chunkSize, index);
+      assert.ok(layout.encOffset > 2 ** 32);
+      assert.ok(layout.plainOffset > 2 ** 32);
+      const plain = syntheticPlainBytes(layout.plainOffset, layout.plainLength, chunkSize);
+      const { dekBytes } = await createVaultRecord(`synthetic-${gb}`, { iterations: 1_000 });
+      const dek = await importDEK(dekBytes);
+      const enc = await encryptChunk(dek, plain);
+      const headerBytes = encodePvidHeader(plainSize, chunkSize);
+      const parts = [
+        { offset: 0, bytes: headerBytes },
+        { offset: layout.encOffset, bytes: enc },
+      ];
+      const size = layout.encOffset + enc.length;
+      const seen = [];
+      const blob = {
+        size,
+        slice(start, end) {
+          const a = Number(start) || 0;
+          const b = end == null ? size : Number(end);
+          seen.push(a);
+          const out = new Uint8Array(Math.max(0, b - a));
+          for (const part of parts) {
+            const from = Math.max(a, part.offset);
+            const to = Math.min(b, part.offset + part.bytes.length);
+            if (to > from) out.set(part.bytes.subarray(from - part.offset, to - part.offset), from - a);
+          }
+          return new Blob([out]);
+        },
+      };
+      const result = await decryptPvidRange(
+        dek,
+        blob,
+        layout.plainOffset,
+        layout.plainOffset + layout.plainLength,
+        { header: { version: 1, chunkSize, originalSize: plainSize } }
+      );
+      assert.equal(bytesEqual(result.bytes, plain), true, `${gb}GB`);
+      assert.ok(seen.some((offset) => offset > 2 ** 32), `${gb}GB slice`);
+    }
   });
 
   it("decryptPvidBlob 在读数据前拒绝过大文件", async () => {
@@ -1077,7 +1199,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v21/);
+    assert.match(sw, /gitbb-v22/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);
