@@ -107,15 +107,14 @@ export function largeSavePreparingLines(size) {
   ];
 }
 
-/** 大文件直出时尽量走「存储到文件」；iOS 仍可能出系统预览时的操作说明。 */
+/** 大文件：解密完成后打开系统分享，引导选「存储到文件」。 */
 export const EXPORT_LARGE_SAVE_TO_FILES_HINT =
-  "请优先选「存储到文件」。若出现系统预览或「在某某应用中打开」（例如百度网盘），点「更多…」再选「存储到文件」即可；那只是系统建议，不是唯一保存方式。存完后关掉该系统页即可回到 gitbb。";
+  "解密完成后会打开系统分享，请选「存储到文件」。保存成功后会自动从 gitbb 移除；取消分享或未保存则不会移除。";
 
-/** 点「保存到系统」之前的说明：大文件走本机下载；完成后回到应用点「确定」才从库里移除，未完成或不点确定不删。 */
+/** 点「保存到系统」之前的说明：大文件先本机解密再系统分享；仅保存成功才删库。 */
 export const EXPORT_LARGE_KEEP_NOTE =
-  "文件较大，点保存后将开始本机下载（不经过系统分享）。请等待下载完成；" +
-  EXPORT_LARGE_SAVE_TO_FILES_HINT +
-  "回到本应用点「确定」后才会从 gitbb 移除这条加密视频，取消、失败或未点确定则不会移除。";
+  "文件较大，点保存后将先在本机解密，再打开系统分享请你选「存储到文件」。" +
+  "保存成功后会自动从 gitbb 移除；取消、失败或未保存则不会移除。";
 
 /**
  * 大文件直出响应使用的 Content-Type。
@@ -126,7 +125,7 @@ export function exportLargeDownloadMime() {
 }
 
 /**
- * 「请点保存」及同类导出说明：大文件走本机下载，完成后从库里移除；小文件仍用分享后移除说明。
+ * 「请点保存」及同类导出说明：大文件先解密再分享，保存成功后移除；小文件仍用分享后移除说明。
  * 混选时两句都给出，以免小文件仍走 Web Share 时丢掉原移除说明。
  */
 export function exportSavePanelNote(items) {
@@ -154,13 +153,13 @@ export function shouldShareExportFiles(files) {
 }
 
 /**
- * 大文件直出：SW 报 end complete / 页面进入 transferred 后，允许删除库里的加密副本
- * （实际删除时机由 UI：用户点完成态「确定」；刚进 transferred 不删）。
- * 取消、失败、中断、锁定、超时等不删。
+ * 大文件：仅在系统分享成功返回（share-resolved，用户已走完保存/分享）后允许删库。
+ * 不能仅因下载字节交给系统 / transferred / 预览弹出就删。
+ * 取消、失败、中断、锁定、分享 AbortError 等不删。
  * 小文件 Web Share（含取消）以及小文件 download-triggered 仍按原规则删除。
  */
 export function shouldDeleteEncryptedCopyAfterHandoff({ largeDownload = false, outcome } = {}) {
-  if (largeDownload) return outcome === "complete" || outcome === "transferred";
+  if (largeDownload) return outcome === "share-resolved";
   return PRESENTED.has(outcome);
 }
 
@@ -433,6 +432,7 @@ export const MSG_EXPORT_ABORT = "gitbb-export-abort";
 export const EXPORT_FAIL_TEXT = {
   "no-controller": "请先完全关掉本应用，再从主屏幕重新打开一次，然后再保存。",
   "no-opfs": "这台设备的存储不支持大文件保存。",
+  "no-share": "系统没能打开「存储到文件」分享。加密文件仍留在库里，可稍后再试。",
   "enc-missing": "加密文件找不到，可能已被系统清理。",
   "bad-pvid": "文件已损坏或密钥不匹配，库内原件未改动。",
   "bad-key": "文件已损坏或密钥不匹配，库内原件未改动。",
@@ -625,44 +625,42 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
   const lines = [];
   const state = session?.state || "preflight";
   if (state === "starting") {
-    lines.push("正在打开系统保存页…");
-    lines.push("若没出现保存页，请点「打开系统保存」。");
+    lines.push("正在本机解密，解密完成后会打开系统「存储到文件」。");
     lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
     if (!wakeLockOk) {
       lines.push("请保持屏幕常亮。若常自动锁屏，可临时把系统自动锁定设为永不。");
     } else {
-      lines.push("请保持屏幕常亮；存完关掉系统页即可回到本应用。");
+      lines.push("请保持屏幕常亮并留在本应用。");
     }
   } else if (state === "streaming") {
-    lines.push(`已交给系统 ${formatBytesSafe(sent)} / ${formatBytesSafe(total)}（${pct}%）`);
+    lines.push(`正在解密 ${formatBytesSafe(sent)} / ${formatBytesSafe(total)}（${pct}%）`);
     if (session?.etaSec == null) {
       lines.push("正在测速…");
     } else {
       const eta = formatExportEta(session.etaSec);
-      lines.push(`传输中。预计还需${eta}（会随实际速度变化）。`);
+      lines.push(`解密中。预计还需${eta}（会随实际速度变化）。`);
     }
-    lines.push(
-      "请保持屏幕常亮并留在本应用。系统如果已弹出提示，请先选「存储到文件」；传输还会继续。"
-    );
+    lines.push("解密完成后会自动打开系统分享，请选「存储到文件」。");
     lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
     if (!wakeLockOk) {
       lines.push("若常自动锁屏，可临时把系统自动锁定设为永不。");
     }
   } else if (state === "stalled") {
-    lines.push(`已交给系统 ${formatBytesSafe(sent)} / ${formatBytesSafe(total)}（${pct}%）`);
-    lines.push("传输好像停住了。");
+    lines.push(`正在解密 ${formatBytesSafe(sent)} / ${formatBytesSafe(total)}（${pct}%）`);
+    lines.push("解密好像停住了。");
   } else if (state === "transferred") {
-    lines.push(`已全部交给系统（${formatBytesSafe(total)}）。`);
+    lines.push(`解密与系统保存已完成（${formatBytesSafe(total)}）。`);
     if (session?.libraryRemoved) {
-      lines.push("请在系统提示或「文件」›下载项里确认。这条加密视频已从 gitbb 移除。");
+      lines.push("这条加密视频已从 gitbb 移除。");
       lines.push("点「确定」关闭本面板并回到资料库。");
     } else if (session?.libraryRemoveFailed) {
-      lines.push("请在系统提示或「文件」›下载项里确认。没能从 gitbb 移除这条加密视频，它仍在库里。");
+      lines.push("没能从 gitbb 移除这条加密视频，它仍在库里。");
       lines.push("点「确定」关闭本面板并回到资料库。");
+    } else if (session?.saveConfirmed) {
+      lines.push("系统分享已完成，正在从 gitbb 移除…");
     } else {
-      lines.push("若系统还开着预览/保存页，先按「更多…」选「存储到文件」，再关掉该页回到本应用。");
+      lines.push("请在系统分享里选「存储到文件」。若已取消，文件仍留在库里。");
       lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
-      lines.push("点「确定」关闭本面板并回到资料库；同时会从 gitbb 移除这条加密视频。");
     }
   } else if (state === "interrupted" || state === "failed" || state === "cancelled") {
     lines.push(exportFailText(session?.failReason));

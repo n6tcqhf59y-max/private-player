@@ -347,7 +347,7 @@ describe("大文件导出流式解密", () => {
     assert.equal(shouldShareExportFiles([new Blob([new Uint8Array(8)])]), false);
   });
 
-  it("点保存后大文件走 SW 按需拉取，不 createObjectURL 整份明文", () => {
+  it("点保存后大文件先 OPFS 解密再 Web Share，不 createObjectURL 整份明文、不用 iframe/_blank 直出", () => {
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
     const handoffFn = app.slice(
@@ -356,26 +356,24 @@ describe("大文件导出流式解密", () => {
     );
     const streamFn = app.slice(
       app.indexOf("async function startLargeExportStream"),
-      app.indexOf("async function handoffPlainExport")
+      app.indexOf("async function filesForHandoff")
     );
     assert.match(handoffFn, /exportEntriesAreLarge/);
     assert.match(handoffFn, /startLargeExportStream/);
     assert.equal(/createObjectURL/.test(handoffFn), false);
     assert.equal(/createObjectURL/.test(streamFn), false);
     assert.equal(/decryptPvidBlob/.test(streamFn), false);
-    assert.equal(/readExportPlain/.test(streamFn), false);
+    assert.match(streamFn, /writeExportPlain/);
+    assert.match(streamFn, /decryptPvidToWritable/);
     assert.match(streamFn, /openExportStreamHandoff\s*\(/);
     assert.equal(/export-download-frame|createElement\(["']iframe["']\)/.test(streamFn), false);
     const openHandoffFn = extractTopLevelFunction(app, "openExportStreamHandoff");
-    assert.match(openHandoffFn, /exportDownloadPath/);
-    assert.match(openHandoffFn, /export-download-link/);
-    assert.match(openHandoffFn, /target\s*=\s*["_']_blank["_']/);
-    assert.match(openHandoffFn, /\.download\s*=/);
+    assert.match(openHandoffFn, /readExportPlain/);
+    assert.match(openHandoffFn, /navigator\.share/);
+    assert.match(openHandoffFn, /canShareFiles/);
+    assert.equal(/target\s*=\s*["']_blank["']/.test(openHandoffFn), false);
     assert.equal(/createElement\(["']iframe["']\)/.test(openHandoffFn), false);
     assert.match(sw, /export-download/);
-    assert.match(sw, /gitbb-export-open/);
-    assert.match(sw, /gitbb-export-range/);
-    assert.match(sw, /Content-Disposition/);
     assert.match(sw, /gitbb-v20/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     const namedPath = exportDownloadPath("tmp", "tok", "假期.mp4");
@@ -383,8 +381,6 @@ describe("大文件导出流式解密", () => {
     assert.match(namedPath, /\.mp4\?/);
     assert.equal(namedPath.includes(".html"), false);
     assert.equal(exportDownloadPath("tmp", "tok", "x.mp4.html").includes(".html.bin"), true);
-    assert.equal(MSG_EXPORT_OPEN, "gitbb-export-open");
-    assert.equal(MSG_EXPORT_RANGE, "gitbb-export-range");
   });
 
   it("SW 向可见页面核对并按窗口拉取明文", () => {
@@ -402,20 +398,24 @@ describe("大文件导出流式解密", () => {
     assert.equal(/openExportPlainFile/.test(exportFn), false);
   });
 
-  it("大文件仅在 transferred/complete 后删除库里的加密副本，其它 outcome 不删", () => {
+  it("大文件仅在 share-resolved 后删除库里的加密副本，其它 outcome 不删", () => {
     assert.equal(
       shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "download-triggered" }),
       false
     );
     assert.equal(
       shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "complete" }),
-      true
+      false
     );
     assert.equal(
       shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "transferred" }),
+      false
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "share-resolved" }),
       true
     );
-    for (const outcome of ["cancelled", "error", "interrupted", "failed", "lock", "start-timeout"]) {
+    for (const outcome of ["cancelled", "error", "interrupted", "failed", "lock", "start-timeout", "share-aborted"]) {
       assert.equal(
         shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome }),
         false,
@@ -450,12 +450,11 @@ describe("大文件导出流式解密", () => {
     const mixed = exportSavePanelNote([small, large]);
     assert.ok(mixed.includes(EXPORT_LARGE_KEEP_NOTE));
     assert.ok(mixed.includes(EXPORT_REMOVE_NOTE));
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /将开始本机下载|将改为/);
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /点「确定」/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /本机解密|系统分享|存储到文件/);
     assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /已改为/);
     assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /仍会保留/);
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /点「确定」后才会从 gitbb 移除/);
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /未点确定则不会移除|未完成则不会移除/);
+    assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /点「确定」后才会从 gitbb 移除/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /取消、失败或未保存则不会移除|未保存则不会移除/);
     assert.match(EXPORT_REMOVE_NOTE, /会立刻从 gitbb 里移除/);
     assert.notEqual(EXPORT_LARGE_KEEP_NOTE, EXPORT_LARGE_DOWNLOAD_NOTE);
 
@@ -540,7 +539,7 @@ describe("大文件导出流式解密", () => {
       etaSec: 120,
     });
     assert.match(lines.title, /交给系统|保存/);
-    assert.ok(lines.lines.some((l) => l.includes("已交给系统")));
+    assert.ok(lines.lines.some((l) => l.includes("正在解密") || l.includes("已交给系统")));
 
     const pattern = syntheticPlainBytes(0, 16, 1024 * 1024);
     assert.equal(pattern.length, 16);
@@ -563,13 +562,14 @@ describe("大文件导出流式解密", () => {
     assert.match(app, /function openExportStreamHandoff/);
     assert.equal(/function finishLargeDownloadKeepCopy/.test(app), false);
     assert.match(app, /MSG_EXPORT_OPEN|gitbb-export-open/);
-    // 大文件入口不应再整包 decryptPvidBlob / readExportPlain / createObjectURL
+    // 大文件入口：流式写 OPFS + Web Share；禁止整包 decryptPvidBlob / createObjectURL
     const startLarge = app.slice(
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function handoffPlainExport")
     );
     assert.equal(/decryptPvidBlob/.test(startLarge), false);
-    assert.equal(/readExportPlain/.test(startLarge), false);
+    assert.match(startLarge, /writeExportPlain/);
+    assert.match(startLarge, /decryptPvidToWritable/);
     assert.equal(/createObjectURL/.test(startLarge), false);
     assert.equal(EXPORT_WINDOW_BYTES, 4 * 1024 * 1024);
   });
@@ -679,25 +679,42 @@ describe("大文件导出流式解密", () => {
     assert.equal(shouldSuppressAutoLock({ exportStreamActive: false, busy: 0 }), false);
   });
 
-  it("问题 14：大文件 transferred 时仍保留，点确定后才整笔删除；半删可自愈", () => {
+  it("问题 14：大文件仅 share-resolved/saveConfirmed 后自动整笔删除；取消不删；半删可自愈", () => {
     const app = readRoot("js/app.js");
     const endFn = extractTopLevelFunction(app, "onExportEndMessage");
-    // 刚进入 transferred 不再立刻删库
     assert.equal(/removeTransferredLargeExport\(state\.exportStream\)/.test(endFn), false);
 
+    const startFn = app.slice(
+      app.indexOf("async function startLargeExportStream"),
+      app.indexOf("async function filesForHandoff")
+    );
+    assert.match(startFn, /saveConfirmed\s*=\s*true/);
+    assert.match(startFn, /removeTransferredLargeExport\(state\.exportStream\)/);
+    assert.match(startFn, /AbortError/);
+
     const renderFn = extractTopLevelFunction(app, "renderExportStreamSheet");
-    assert.match(renderFn, /removeTransferredLargeExport\(sess\)/);
+    assert.equal(/removeTransferredLargeExport\(sess\)/.test(renderFn), false);
     assert.match(renderFn, /endExportStreamSession\("done"\)/);
 
     const removeFn = extractTopLevelFunction(app, "removeTransferredLargeExport");
-    assert.match(removeFn, /sess\.state !== "transferred"/);
+    assert.match(removeFn, /saveConfirmed/);
+    assert.match(removeFn, /share-resolved/);
     assert.match(removeFn, /shouldDeleteEncryptedCopyAfterHandoff\(\{\s*largeDownload:\s*true/);
     assert.match(removeFn, /performDelete\(item,\s*"export-large"\)/);
     assert.match(removeFn, /libraryRemoveStarted/);
 
-    const delFn = extractTopLevelFunction(app, "performDelete");
-    assert.match(delFn, /streamTransferred/);
-    assert.match(delFn, /stream\.state === "transferred"/);
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "share-resolved" }),
+      true
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "transferred" }),
+      false
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "share-aborted" }),
+      false
+    );
 
     const loadFn = extractTopLevelFunction(app, "loadCurrentVideo");
     assert.match(loadFn, /无法查看/);
@@ -708,8 +725,13 @@ describe("大文件导出流式解密", () => {
     assert.equal(/batch\.ids\s*=\s*items\.map/.test(beginFn), false);
     assert.match(beginFn, /while\s*\(\s*index\s*<\s*ids\.length\s*\)/);
 
-    const pending = exportStreamStatusLines({ state: "transferred", plainSize: 10, sentBytes: 10 });
-    assert.ok(pending.lines.some((line) => line.includes("点「确定」") && (line.includes("移除") || line.includes("资料库"))));
+    const pending = exportStreamStatusLines({
+      state: "transferred",
+      plainSize: 10,
+      sentBytes: 10,
+      saveConfirmed: true,
+    });
+    assert.ok(pending.lines.some((line) => line.includes("移除") || line.includes("存储到文件")));
     const done = exportStreamStatusLines({ state: "transferred", plainSize: 10, sentBytes: 10, libraryRemoved: true });
     assert.ok(done.lines.some((line) => line.includes("已从 gitbb 移除")));
     assert.equal(done.lines.some((line) => line.includes("仍保留")), false);
@@ -722,30 +744,24 @@ describe("大文件导出流式解密", () => {
     assert.ok(failed.lines.some((line) => line.includes("仍在库里")));
   });
 
-  it("问题 13：大文件直出不用 iframe，改顶层 a[download][_blank]，且可关掉完成面板", () => {
+  it("问题 13：大文件解密后走 Web Share「存储到文件」，不用 iframe/_blank 下载预览", () => {
     const app = readRoot("js/app.js");
-    const sw = readRoot("sw.js");
     const startFn = app.slice(
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function filesForHandoff")
     );
+    assert.match(startFn, /writeExportPlain/);
+    assert.match(startFn, /decryptPvidToWritable/);
     assert.match(startFn, /openExportStreamHandoff\s*\(/);
     assert.equal(/export-download-frame|createElement\(["']iframe["']\)/.test(startFn), false);
-    assert.match(app, /function openExportStreamHandoff/);
+    assert.equal(/target\s*=\s*["']_blank["']/.test(startFn), false);
+    assert.match(app, /async function openExportStreamHandoff/);
     const handoffFn = extractTopLevelFunction(app, "openExportStreamHandoff");
-    assert.match(handoffFn, /exportDownloadPath\s*\(/);
-    assert.match(handoffFn, /export-download-link/);
-    assert.match(handoffFn, /target\s*=\s*["_']_blank["_']/);
-    assert.match(handoffFn, /\.download\s*=/);
+    assert.match(handoffFn, /readExportPlain/);
+    assert.match(handoffFn, /navigator\.share/);
+    assert.equal(/target\s*=\s*["']_blank["']/.test(handoffFn), false);
     assert.equal(/createElement\(["']iframe["']\)/.test(handoffFn), false);
-    const pathWithExt = exportDownloadPath("sid1", "tok", "桃乃木香奈.mp4");
-    assert.match(pathWithExt, /\/sid1\//);
-    assert.match(pathWithExt, /\.mp4\?s=/);
-    assert.equal(/\.html(\?|$)/.test(pathWithExt), false);
-    assert.equal(pathWithExt.toLowerCase().includes(".mp4.html"), false);
-    assert.match(sw, /sidPart/);
-    assert.match(sw, /X-Content-Type-Options/);
-    assert.match(sw, /nosniff/);
+    assert.equal(/exportDownloadPath/.test(handoffFn), false);
 
     assert.match(app, /function restoreExportStreamSheetIfNeeded/);
     const restoreFn = extractTopLevelFunction(app, "restoreExportStreamSheetIfNeeded");
@@ -758,29 +774,32 @@ describe("大文件导出流式解密", () => {
 
     const renderFn = extractTopLevelFunction(app, "renderExportStreamSheet");
     assert.match(renderFn, /onDismiss/);
-    assert.match(renderFn, /endExportStreamSession\("dismiss"\)/);
-    assert.match(renderFn, /打开系统保存/);
-    assert.match(renderFn, /openExportStreamHandoff\s*\(/);
-
-    const pending = exportStreamStatusLines({ state: "transferred", plainSize: 10, sentBytes: 10 });
-    assert.ok(pending.lines.some((line) => line.includes("关掉") || line.includes("回到")));
-    assert.ok(pending.lines.some((line) => line.includes("确定") && line.includes("资料库")));
+    assert.equal(/打开系统保存/.test(renderFn), false);
+    const starting = exportStreamStatusLines({ state: "starting", plainSize: 10, sentBytes: 0 });
+    assert.ok(starting.lines.some((line) => line.includes("存储到文件") || line.includes("解密")));
+    const done = exportStreamStatusLines({
+      state: "transferred",
+      plainSize: 10,
+      sentBytes: 10,
+      libraryRemoved: true,
+    });
+    assert.ok(done.lines.some((line) => line.includes("确定") && line.includes("资料库")));
   });
 
-  it("问题 15：大文件直出尽量走存储到文件，并说清系统预览步骤", () => {
+  it("问题 15：大文件交接文案指向系统分享「存储到文件」（本轮顺带弱化预览/网盘依赖）", () => {
     assert.equal(exportLargeDownloadMime(), "application/octet-stream");
     assert.match(EXPORT_LARGE_SAVE_TO_FILES_HINT, /存储到文件/);
-    assert.match(EXPORT_LARGE_SAVE_TO_FILES_HINT, /更多/);
+    assert.match(EXPORT_LARGE_SAVE_TO_FILES_HINT, /系统分享|分享/);
     assert.match(EXPORT_LARGE_KEEP_NOTE, /存储到文件/);
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /百度网盘|某某应用/);
+    assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /百度网盘/);
 
     const app = readRoot("js/app.js");
     const startFn = app.slice(
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function filesForHandoff")
     );
-    assert.match(startFn, /exportLargeDownloadMime\s*\(/);
     assert.match(startFn, /nameMime/);
+    assert.match(startFn, /openExportStreamHandoff/);
 
     const starting = exportStreamStatusLines({ state: "starting", plainSize: 10, sentBytes: 0 }, { wakeLockOk: true });
     assert.ok(starting.lines.some((line) => line.includes("存储到文件")));
@@ -788,9 +807,7 @@ describe("大文件导出流式解密", () => {
       { state: "streaming", plainSize: 10, sentBytes: 4, etaSec: 12 },
       { wakeLockOk: true }
     );
-    assert.ok(streaming.lines.some((line) => line.includes("存储到文件")));
-    const transferred = exportStreamStatusLines({ state: "transferred", plainSize: 10, sentBytes: 10 });
-    assert.ok(transferred.lines.some((line) => line.includes("更多") || line.includes("存储到文件")));
+    assert.ok(streaming.lines.some((line) => line.includes("存储到文件") || line.includes("解密")));
   });
 
   it("decryptPvidBlob 在读数据前拒绝过大文件", async () => {
@@ -861,7 +878,8 @@ describe("导出流程", () => {
     assert.equal("url" in payload, false);
     assert.equal(payload.files.length, 2);
     const shares = app.match(/navigator\.share\([^)]*\)/g) || [];
-    assert.equal(shares.length, 2);
+    // 小文件 handoff + 单文件备用分享 + 大文件 openExportStreamHandoff
+    assert.equal(shares.length, 3);
     assert.ok(shares.every((call) => call.includes("shareFilesPayload")));
     assert.equal(app.includes('title: "gitbb"'), false);
     assert.equal(app.includes("title: files.length"), false);

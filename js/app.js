@@ -1412,7 +1412,7 @@ async function performDelete(item, cause) {
     );
     if ((!entry || !deletionAllowed(entry.session)) && !streamTransferred) return false;
   } else if (cause === "export-large") {
-    // 大文件直出已进入 transferred；用户可能已点「确定」清掉会话，仍允许删当前这条。
+    // 大文件：仅在分享成功后的 removeTransferredLargeExport 调用；允许删当前这条。
   } else if (cause !== "library") {
     return false;
   }
@@ -1805,23 +1805,27 @@ function releaseExportStreamTransport() {
 }
 
 /**
- * 大文件直出交接：顶层 <a download target="_blank">，避免 hidden iframe 在 iOS PWA
- * 弹出无关闭控件的系统预览（用户只能划掉后台）。新页/Safari 有关闭路径，存完可回 gitbb。
- * SW 仍向主窗口核对 token / 拉明文；新窗口只消费下载响应。
+ * 大文件交接：解密暂存就绪后走 Web Share（系统「存储到文件」），
+ * 不再用 iframe / a[_blank] 直出下载（那种会卡在无关闭的系统预览）。
  */
-function openExportStreamHandoff(sess = state.exportStream) {
-  if (!sess?.sid || !sess?.token) return;
-  const url = new URL(exportDownloadPath(sess.sid, sess.token, sess.fileName), location.href);
-  const link = document.createElement("a");
-  link.href = url.pathname + url.search;
-  link.download = sess.fileName || "export.bin";
-  link.target = "_blank";
-  link.rel = "noopener";
-  link.className = "export-download-link";
-  document.body.append(link);
-  link.click();
-  link.remove();
-  state.exportStreamFrame = null;
+async function openExportStreamHandoff(sess = state.exportStream) {
+  if (!sess?.tempPlainId || !sess?.fileName) {
+    throw Object.assign(new Error("NO_TEMP"), { code: "NO_TEMP" });
+  }
+  const file = await readExportPlain(sess.tempPlainId, { fileName: sess.fileName });
+  if (!file) {
+    throw Object.assign(new Error("NO_TEMP"), { code: "NO_TEMP" });
+  }
+  // 大文件故意不走 shouldShareExportFiles 的 32MiB 上限：明文已在 OPFS，分享用磁盘 File。
+  if (!canShareFiles([file])) {
+    throw Object.assign(new Error("NO_SHARE"), { code: "NO_SHARE" });
+  }
+  state.exportShareActive = true;
+  try {
+    await navigator.share(shareFilesPayload([file]));
+  } finally {
+    state.exportShareActive = false;
+  }
 }
 
 /** 从系统预览/后台回到前台时，把完成态面板再亮出来，避免只能划掉后台。 */
@@ -1900,44 +1904,23 @@ function renderExportStreamSheet() {
       label: "确定",
       className: "btn-primary",
       onClick: async () => {
-        const wasTransferred = sess.state === "transferred";
-        // 产品改规：成功交给系统后，点「确定」才整笔删除；取消/失败路径不会走到这里。
-        if (wasTransferred) {
-          await removeTransferredLargeExport(sess);
-        }
+        const wasTransferred = sess.state === "transferred" && sess.saveConfirmed;
         endExportStreamSession("done");
         if (wasTransferred) await continueLargeExportBatch();
       },
     });
   } else {
     actions.push({
-      label: "打开系统保存",
-      className: "btn-primary",
-      keepOpen: true,
-      onClick: () => {
-        openExportStreamHandoff(sess);
-      },
-    });
-    actions.push({
       label: "取消保存",
       className: "btn-ghost",
       onClick: () => cancelExportStream("user-cancel"),
-    });
-    actions.push({
-      label: "知道了",
-      className: "btn-ghost",
-      keepOpen: true,
-      onClick: () => {
-        sess.sheetHidden = true;
-        closeOverlay();
-      },
     });
   }
   openSheet({
     title: view.title,
     body: wrap,
     persist: !isExportStreamTerminal(sess.state) && sess.state !== "stalled",
-    // 完成态点遮罩可关掉面板回到资料库；不在这里删库（删库只在点「确定」）。
+    // 完成态点遮罩可关掉面板回到资料库；删库已在分享成功后自动完成，遮罩不删库。
     onDismiss: isExportStreamTerminal(sess.state)
       ? () => {
           if (state.exportStream && state.exportStream.sid === sess.sid) {
@@ -1953,6 +1936,11 @@ async function cancelExportStream(reason = "user-cancel") {
   const sess = state.exportStream;
   if (!sess) return;
   try {
+    sess.abortController?.abort?.();
+  } catch {
+    /* 忽略 */
+  }
+  try {
     navigator.serviceWorker?.controller?.postMessage({
       type: MSG_EXPORT_ABORT,
       sid: sess.sid,
@@ -1960,6 +1948,11 @@ async function cancelExportStream(reason = "user-cancel") {
     });
   } catch {
     /* 忽略 */
+  }
+  const tempId = sess.tempPlainId;
+  sess.tempPlainId = null;
+  if (tempId) {
+    deleteExportPlain(tempId).catch(() => {});
   }
   applyExportStreamEvent({
     type: reason === "lock" ? "lock" : "cancel",
@@ -2094,9 +2087,9 @@ function onExportProgressMessage(event) {
 }
 
 async function removeTransferredLargeExport(sess = state.exportStream) {
-  // 仅在完成态点「确定」时调用；transferred 当时不删。
-  if (!sess || sess.state !== "transferred" || sess.libraryRemoved || sess.libraryRemoveStarted) return;
-  const outcome = "complete";
+  // 仅在系统分享成功（saveConfirmed / share-resolved）后调用；取消/失败/未保存不删。
+  if (!sess || !sess.saveConfirmed || sess.libraryRemoved || sess.libraryRemoveStarted) return;
+  const outcome = "share-resolved";
   if (!shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome })) return;
   sess.libraryRemoveStarted = true;
   const item =
@@ -2111,6 +2104,11 @@ async function removeTransferredLargeExport(sess = state.exportStream) {
   if (state.exportStream && state.exportStream.sid === sess.sid) {
     state.exportStream.libraryRemoved = Boolean(ok);
     state.exportStream.libraryRemoveFailed = !ok;
+  }
+  const tempId = sess.tempPlainId;
+  sess.tempPlainId = null;
+  if (tempId) {
+    deleteExportPlain(tempId).catch(() => {});
   }
 }
 
@@ -2133,7 +2131,7 @@ function onExportEndMessage(event) {
     bumpActivity();
   }
   renderExportStreamSheet();
-  // 进入 transferred 时库里仍保留；用户回到应用点「确定」后再整笔删除（见完成态按钮）。
+  // 大文件主路径已改为 OPFS 解密 + Web Share；SW end 仅作兼容，不在此删库。
 }
 
 function onExportDownloadStarted(event) {
@@ -2152,7 +2150,6 @@ function onExportDownloadStarted(event) {
 }
 
 async function preflightLargeExport(item) {
-  if (!navigator.serviceWorker?.controller) return "no-controller";
   if (!(await hasOPFS())) return "no-opfs";
   const enc = await readEncryptedVideo(item.id);
   if (!enc) return "enc-missing";
@@ -2201,10 +2198,12 @@ async function startLargeExportStream(item) {
   const { enc, header } = pre;
   const nameMime = exportContentType(item.name, item.mime);
   const fileName = exportFileName(item.name, nameMime);
-  // 直出用 octet-stream，降低 iOS 按视频类型弹出 Quick Look /「在百度网盘打开」的概率；文件名仍带原扩展名，并写入下载 URL 路径，避免系统追加 .html。
-  const mime = exportLargeDownloadMime();
+  // 分享用真实 MIME；不再走 SW 直出 octet-stream / Quick Look。
+  const mime = nameMime;
   const sid = randomToken16();
   const token = randomToken16();
+  const tempId = randomId();
+  const abortController = typeof AbortController === "function" ? new AbortController() : null;
   const wakeLockOk = await tryExportWakeLock();
   state.exportRateMeter = createRateMeter();
   state.exportStream = {
@@ -2219,6 +2218,9 @@ async function startLargeExportStream(item) {
     chunkSize: header.chunkSize,
     blob: enc,
     header,
+    tempPlainId: tempId,
+    abortController,
+    saveConfirmed: false,
     state: "preflight",
     failReason: null,
     startedAt: null,
@@ -2234,28 +2236,14 @@ async function startLargeExportStream(item) {
     sheetHidden: false,
   };
   applyExportStreamEvent({ type: "start", at: Date.now() });
-  // preflight 的 endBusy 可能已启动闲置计时；进入 starting 后立刻清掉。
   armIdleTimer();
   renderExportStreamSheet();
-  if ((Number(header.originalSize) || 0) >= 1024 * 1024 * 1024) {
-    /* 空间提示已在警告弹层写过；这里只保证状态文案里有常亮提示 */
-  }
   if (!wakeLockOk) {
     /* 文案由 exportStreamStatusLines 处理 */
   }
-  // 不用 hidden iframe：iOS PWA 会盖住应用且无叉/完成。改顶层 a[download][_blank]。
-  openExportStreamHandoff(state.exportStream);
+
   state.exportStreamTimers = {
-    start: setTimeout(() => {
-      if (!state.exportStream || state.exportStream.sid !== sid) return;
-      if (state.exportStream.state === "starting") {
-        applyExportStreamEvent({ type: "fail", failReason: "start-timeout", at: Date.now() });
-        state.exportStream.sheetHidden = false;
-        // 失败后仍要保留会话，否则「重新保存」拿不到 sess.item。
-        releaseExportStreamTransport();
-        renderExportStreamSheet();
-      }
-    }, EXPORT_START_TIMEOUT_MS),
+    start: null,
     stall: setInterval(() => {
       if (!state.exportStream || state.exportStream.sid !== sid) return;
       if (document.hidden) return;
@@ -2269,6 +2257,104 @@ async function startLargeExportStream(item) {
       cancelExportStream("sw-gone");
     }, EXPORT_SESSION_HARD_CAP_MS),
   };
+
+  try {
+    await writeExportPlain(
+      tempId,
+      async (writable) => {
+        await decryptPvidToWritable(state.dekKey, enc, writable, {
+          signal: abortController?.signal,
+          onProgress: (done, total) => {
+            if (!state.exportStream || state.exportStream.sid !== sid) return;
+            const at = Date.now();
+            if (!state.exportRateMeter) state.exportRateMeter = createRateMeter();
+            const meter = state.exportRateMeter.update(done, at);
+            const etaSec = state.exportRateMeter.etaSec(Math.max(0, (total || 0) - done));
+            if (state.exportStream.state === "starting") {
+              applyExportStreamEvent({ type: "started", at });
+            }
+            applyExportStreamEvent({
+              type: "progress",
+              sent: done,
+              at,
+              rateBps: meter.rateBps,
+              etaSec,
+            });
+            armIdleTimer();
+            if (!state.exportStream.sheetHidden) renderExportStreamSheet();
+          },
+        });
+      },
+      { fileName, mime, expectedBytes: header.originalSize }
+    );
+
+    if (!state.exportStream || state.exportStream.sid !== sid) return;
+    if (abortController?.signal?.aborted) {
+      await cancelExportStream("user-cancel");
+      return;
+    }
+
+    // 解密完成：立刻打开系统分享（存储到文件），不经过会卡死的下载预览。
+    applyExportStreamEvent({ type: "started", at: Date.now() });
+    if (!state.exportStream.sheetHidden) renderExportStreamSheet();
+    try {
+      await openExportStreamHandoff(state.exportStream);
+    } catch (err) {
+      if (!state.exportStream || state.exportStream.sid !== sid) return;
+      const temp = state.exportStream.tempPlainId;
+      state.exportStream.tempPlainId = null;
+      if (temp) deleteExportPlain(temp).catch(() => {});
+      if (err?.name === "AbortError") {
+        applyExportStreamEvent({ type: "cancel", failReason: "user-cancel", at: Date.now() });
+        state.exportStream.sheetHidden = false;
+        releaseExportStreamTransport();
+        renderExportStreamSheet();
+        return;
+      }
+      const code = err?.code === "NO_SHARE" ? "no-share" : err?.code === "NO_TEMP" ? "enc-missing" : "sw-gone";
+      applyExportStreamEvent({ type: "fail", failReason: code, at: Date.now() });
+      state.exportStream.sheetHidden = false;
+      releaseExportStreamTransport();
+      renderExportStreamSheet();
+      return;
+    }
+
+    if (!state.exportStream || state.exportStream.sid !== sid) return;
+    // 分享成功 = 已保存信号（share-resolved）；立刻整笔删库。取消不会走到这里。
+    state.exportStream.saveConfirmed = true;
+    applyExportStreamEvent({
+      type: "end",
+      outcome: "complete",
+      sent: header.originalSize,
+      at: Date.now(),
+    });
+    releaseExportStreamTransport();
+    await removeTransferredLargeExport(state.exportStream);
+    if (state.exportStream) state.exportStream.sheetHidden = false;
+    bumpActivity();
+    renderExportStreamSheet();
+  } catch (err) {
+    if (!state.exportStream || state.exportStream.sid !== sid) return;
+    const temp = state.exportStream.tempPlainId;
+    state.exportStream.tempPlainId = null;
+    if (temp) deleteExportPlain(temp).catch(() => {});
+    if (err?.name === "AbortError" || abortController?.signal?.aborted) {
+      applyExportStreamEvent({ type: "cancel", failReason: "user-cancel", at: Date.now() });
+    } else {
+      const code =
+        err?.code === "QUOTA"
+          ? "no-opfs"
+          : err?.code === "TOO_LARGE_FOR_MEMORY" || err?.code === "NO_OPFS"
+            ? "no-opfs"
+            : err?.code === "DECRYPT_FAIL" || err?.code === "BAD_PVID"
+              ? "bad-pvid"
+              : "sw-gone";
+      applyExportStreamEvent({ type: "fail", failReason: code, at: Date.now() });
+    }
+    state.exportStream.sheetHidden = false;
+    releaseExportStreamTransport();
+    renderExportStreamSheet();
+  }
 }
 
 
