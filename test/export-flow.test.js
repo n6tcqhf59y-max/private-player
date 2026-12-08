@@ -372,6 +372,11 @@ describe("大文件导出流式解密", () => {
     assert.match(sw, /Content-Disposition/);
     assert.match(sw, /gitbb-v20/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
+    const namedPath = exportDownloadPath("tmp", "tok", "假期.mp4");
+    assert.match(namedPath, /export-download\/tmp\//);
+    assert.match(namedPath, /\.mp4\?/);
+    assert.equal(namedPath.includes(".html"), false);
+    assert.equal(exportDownloadPath("tmp", "tok", "x.mp4.html").includes(".html.bin"), true);
     assert.equal(MSG_EXPORT_OPEN, "gitbb-export-open");
     assert.equal(MSG_EXPORT_RANGE, "gitbb-export-range");
   });
@@ -711,8 +716,23 @@ describe("大文件导出流式解密", () => {
     assert.ok(failed.lines.some((line) => line.includes("仍在库里")));
   });
 
-  it("问题 13：从系统预览回到应用可恢复完成面板并关掉", () => {
+  it("问题 13：直出文件名不含 .html，且从系统预览回到应用可关掉完成面板", () => {
     const app = readRoot("js/app.js");
+    const sw = readRoot("sw.js");
+    const startFn = app.slice(
+      app.indexOf("async function startLargeExportStream"),
+      app.indexOf("async function filesForHandoff")
+    );
+    assert.match(startFn, /exportDownloadPath\(\s*sid\s*,\s*token\s*,\s*fileName\s*\)/);
+    const pathWithExt = exportDownloadPath("sid1", "tok", "桃乃木香奈.mp4");
+    assert.match(pathWithExt, /\/sid1\//);
+    assert.match(pathWithExt, /\.mp4\?s=/);
+    assert.equal(/\.html(\?|$)/.test(pathWithExt), false);
+    assert.equal(pathWithExt.toLowerCase().includes(".mp4.html"), false);
+    assert.match(sw, /sidPart/);
+    assert.match(sw, /X-Content-Type-Options/);
+    assert.match(sw, /nosniff/);
+
     assert.match(app, /function restoreExportStreamSheetIfNeeded/);
     const restoreFn = extractTopLevelFunction(app, "restoreExportStreamSheetIfNeeded");
     assert.match(restoreFn, /isExportStreamTerminal/);

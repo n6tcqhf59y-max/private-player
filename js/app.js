@@ -2172,7 +2172,7 @@ async function startLargeExportStream(item) {
   const { enc, header } = pre;
   const nameMime = exportContentType(item.name, item.mime);
   const fileName = exportFileName(item.name, nameMime);
-  // 直出用 octet-stream，降低 iOS 按视频类型弹出 Quick Look /「在百度网盘打开」的概率；文件名仍带原扩展名。
+  // 直出用 octet-stream，降低 iOS 按视频类型弹出 Quick Look /「在百度网盘打开」的概率；文件名仍带原扩展名，并写入下载 URL 路径，避免系统追加 .html。
   const mime = exportLargeDownloadMime();
   const sid = randomToken16();
   const token = randomToken16();
@@ -2214,7 +2214,7 @@ async function startLargeExportStream(item) {
   if (!wakeLockOk) {
     /* 文案由 exportStreamStatusLines 处理 */
   }
-  const url = new URL(exportDownloadPath(sid, token), location.href);
+  const url = new URL(exportDownloadPath(sid, token, fileName), location.href);
   const frame = document.createElement("iframe");
   frame.hidden = true;
   frame.className = "export-download-frame";
