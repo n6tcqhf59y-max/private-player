@@ -1187,7 +1187,7 @@ function plainExportWarningBody(items) {
   if (allLargeExportItems(list)) {
     const big = document.createElement("p");
     big.textContent =
-      "将直接保存，不会先在手机上生成一份明文副本。请优先选「存储到文件」；若系统弹出预览或「在某某应用中打开」（例如百度网盘），点「更多…」再选「存储到文件」。下载完成并回到本应用后，点「确定」才会从 gitbb 移除这条加密视频；取消、失败或未点确定都不会移除。请保持屏幕常亮并留在本应用。";
+      "将直接保存，不会先在手机上生成一份明文副本。请优先选「存储到文件」；若系统弹出预览或「在某某应用中打开」（例如百度网盘），点「更多…」再选「存储到文件」。点「保存到文件」并把原视频交给系统之后，这条加密视频会立刻从 gitbb 移除，即使你关掉系统面板也一样。点保存之前停止、解密失败或没能开始保存，都不会移除。请保持屏幕常亮并留在本应用。";
     wrap.append(big);
     const needSpace = list.some((item) => (Number(item.size) || 0) >= 1024 * 1024 * 1024);
     if (needSpace) {
@@ -1704,7 +1704,7 @@ function releaseDownloadUrls(urls) {
  * 明文已经在 OPFS 上。slice 只改类型，不复制字节。点击必须同步，所以 File 在解密结束时已经取好。
  * 不用 target=_blank，也不用 iframe，避免再打开关不掉的预览页。
  */
-function confirmLargeExportShare() {
+async function confirmLargeExportShare() {
   const sess = state.exportStream;
   if (!sess || sess.state !== "ready" || !sess.plainFile) return;
   if (shouldShareExportFiles([sess.plainFile])) {
@@ -1723,12 +1723,27 @@ function confirmLargeExportShare() {
   link.rel = "noopener";
   link.className = "export-download-link";
   document.body.append(link);
-  link.click();
+  try {
+    link.click();
+  } catch {
+    link.remove();
+    URL.revokeObjectURL(url);
+    sess.downloadUrls = (sess.downloadUrls || []).filter((item) => item !== url);
+    if (sess.downloadUrl === url) {
+      sess.downloadUrl = sess.downloadUrls.length ? sess.downloadUrls[sess.downloadUrls.length - 1] : null;
+    }
+    toast("系统没能开始保存。加密副本仍留在库里。");
+    return;
+  }
   link.remove();
   sess.downloadStarted = true;
   bumpActivity();
-  renderExportStreamSheet();
-  toast("已开始保存。请到「文件」App 的「下载」里查看。");
+  // 下载链接已经点下去，系统分享或「文件」下载已经接手。只删当前这一条。
+  // 明文暂存还要留着，等系统拷完；点保存之前的取消不会走到这里。
+  if (!sess.libraryRemoved && !sess.libraryRemoveStarted) {
+    await removeTransferredLargeExport(sess, { keepPlain: true, userSave: true });
+  }
+  if (state.exportStream && state.exportStream.sid === sess.sid) renderExportStreamSheet();
 }
 
 function closeLargePlainDownload() {
@@ -2035,11 +2050,15 @@ function onExportProgressMessage(event) {
   if (!sess.sheetHidden) renderExportStreamSheet();
 }
 
-async function removeTransferredLargeExport(sess = state.exportStream) {
-  // 仅在系统分享成功（saveConfirmed / share-resolved）后调用；取消/失败/未保存不删。
-  if (!sess || !sess.saveConfirmed || sess.libraryRemoved || sess.libraryRemoveStarted) return;
-  const outcome = "share-resolved";
-  if (!shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome })) return;
+async function removeTransferredLargeExport(sess = state.exportStream, options = {}) {
+  // 系统分享成功（saveConfirmed / share-resolved），或用户点保存后下载已触发，才删当前这一条。
+  // 取消、解密失败、分享或下载没能开始，都不进这里。
+  const keepPlain = options.keepPlain === true;
+  const userSave = options.userSave === true;
+  if (!sess || sess.libraryRemoved || sess.libraryRemoveStarted) return;
+  if (!sess.saveConfirmed && !userSave) return;
+  const outcome = userSave ? "download-triggered" : "share-resolved";
+  if (!shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome, userSave })) return;
   sess.libraryRemoveStarted = true;
   const item =
     (sess.item && sess.item.id ? sess.item : null) ||
@@ -2053,7 +2072,12 @@ async function removeTransferredLargeExport(sess = state.exportStream) {
   if (state.exportStream && state.exportStream.sid === sess.sid) {
     state.exportStream.libraryRemoved = Boolean(ok);
     state.exportStream.libraryRemoveFailed = !ok;
+    if (!ok) state.exportStream.libraryRemoveStarted = false;
+  } else if (!ok) {
+    sess.libraryRemoveStarted = false;
+    sess.libraryRemoveFailed = true;
   }
+  if (keepPlain) return;
   const tempId = sess.tempPlainId;
   sess.tempPlainId = null;
   if (tempId) {
@@ -2374,31 +2398,42 @@ async function handoffPlainExport(gen) {
     failed = err;
   }
   exp.sharing = false;
-  state.exportShareActive = false;
-  endBusy();
-  if (!exportStillCurrent(gen)) return;
-  if (failed) {
-    if (failed.name === "AbortError") {
-      outcome = "share-aborted";
-    } else {
-      toast("系统分享没有打开，请再点一次。加密副本仍保留");
-      return;
-    }
+  const releaseShareGuard = () => {
+    state.exportShareActive = false;
+    endBusy();
+  };
+  // 先记下分享结果并删库，再放下「分享进行中」。否则 endBusy 可能先锁定，跳过删除。
+  if (failed && failed.name !== "AbortError") {
+    releaseShareGuard();
+    if (!exportStillCurrent(gen)) return;
+    toast("系统分享没有打开，请再点一次。加密副本仍保留");
+    return;
+  }
+  if (failed?.name === "AbortError") outcome = "share-aborted";
+  if (!exportStillCurrent(gen)) {
+    releaseShareGuard();
+    return;
   }
   if (!shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: false, outcome })) {
+    releaseShareGuard();
     return;
   }
   const presented = exp.mode === "sequential" ? [exp.entries[exp.index]] : exp.entries;
   for (const entry of presented) {
     const stepped = applyExportAction(entry.session, { type: outcome });
     if (stepped.rejected || !stepped.deleteEncryptedCopy || !deletionAllowed(stepped.session)) {
+      releaseShareGuard();
       abortPlainExport("cancel");
       toast("导出状态异常，未移除加密副本");
       return;
     }
     entry.session = stepped.session;
   }
-  await removePresentedExport(gen);
+  try {
+    await removePresentedExport(gen);
+  } finally {
+    releaseShareGuard();
+  }
 }
 
 async function removePresentedExport(gen) {
