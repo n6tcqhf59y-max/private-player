@@ -119,12 +119,12 @@ export function largeSavePreparingLines(size) {
 
 /** 大文件：解密完成后由用户点「保存到文件」，交给系统下载，不走会杀页的 Web Share。 */
 export const EXPORT_LARGE_SAVE_TO_FILES_HINT =
-  "解密完成后点「保存到文件」，系统会把原视频下载到「文件」。若打开的是预览，请在分享里选「存储到文件」。这次下载不会从 gitbb 移除加密副本。";
+  "解密完成后点「保存到文件」。系统会下载，或打开分享让你选「存储到文件」。文件一旦交给系统，加密副本会立刻从 gitbb 移除，即使你关掉面板也一样。点保存之前取消则不会移除。";
 
-/** 点「保存到系统」之前的说明：大文件先本机解密，再下载到系统；未保存不删库。 */
+/** 点「保存到系统」之前的说明：大文件先本机解密，再交给系统；交给系统后立刻删库。 */
 export const EXPORT_LARGE_KEEP_NOTE =
-  "文件较大，点保存后将先在本机解密，再点「保存到文件」。请到系统「存储到文件」或「下载」里确认。" +
-  "取消、失败或未保存则不会移除。";
+  "文件较大，点保存后将先在本机解密，再点「保存到文件」交给系统「存储到文件」。" +
+  "文件一旦交给系统就会从 gitbb 移除，即使取消面板也一样。点保存之前停止、解密失败或没能开始保存，则不会移除。";
 
 /**
  * 大文件直出响应使用的 Content-Type。
@@ -163,13 +163,22 @@ export function shouldShareExportFiles(files) {
 }
 
 /**
- * 大文件：仅在系统分享成功返回（share-resolved，用户已走完保存/分享）后允许删库。
- * 不能仅因下载字节交给系统 / transferred / 预览弹出就删。
- * 取消、失败、中断、锁定、分享 AbortError 等不删。
+ * 大文件：不能仅因传输进度、transferred，或未经用户点保存的 download-triggered 就删。
+ * 系统分享已经成功返回（share-resolved），或用户点了「保存到文件」且下载已经触发
+ * （userSave + download-triggered，面板随后取消也不再留在库里）才删。
+ * 点保存之前的取消、解密失败、锁定、分享没能打开，都不删。
  * 小文件 Web Share（含取消）以及小文件 download-triggered 仍按原规则删除。
  */
-export function shouldDeleteEncryptedCopyAfterHandoff({ largeDownload = false, outcome } = {}) {
-  if (largeDownload) return outcome === "share-resolved";
+export function shouldDeleteEncryptedCopyAfterHandoff({
+  largeDownload = false,
+  outcome,
+  userSave = false,
+} = {}) {
+  if (largeDownload) {
+    if (outcome === "share-resolved") return true;
+    if (userSave && outcome === "download-triggered") return true;
+    return false;
+  }
   return PRESENTED.has(outcome);
 }
 
@@ -669,10 +678,14 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
     lines.push("解密好像停住了。");
   } else if (state === "ready") {
     lines.push(`解密已完成（${formatBytesSafe(total)}）。`);
-    if (session?.downloadStarted) {
-      lines.push("已开始保存。请到「文件」App 的「下载」里查看。");
-      lines.push("若系统打开的是预览，请在分享里选「存储到文件」，再回到这里。");
-      lines.push("加密副本还在。确认文件已经留下之后，可以自行删除。");
+    if (session?.libraryRemoved) {
+      lines.push("已交给系统。这条加密视频已从 gitbb 移除。");
+      lines.push("请到「文件」里确认。关掉系统面板也不会把这一份留在 gitbb。");
+    } else if (session?.libraryRemoveFailed) {
+      lines.push("没能从 gitbb 移除这条加密视频，它仍在库里。");
+    } else if (session?.downloadStarted) {
+      lines.push("已开始保存。正在从 gitbb 移除…");
+      lines.push("若系统打开的是预览，请在分享里选「存储到文件」。");
     } else {
       lines.push("请点「保存到文件」。原视频交给系统下载，不会整段放进内存。");
       lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);

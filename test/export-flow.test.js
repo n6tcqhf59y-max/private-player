@@ -414,6 +414,18 @@ describe("大文件导出流式解密", () => {
       false
     );
     assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({
+        largeDownload: true,
+        outcome: "download-triggered",
+        userSave: true,
+      }),
+      true
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "cancelled", userSave: true }),
+      false
+    );
+    assert.equal(
       shouldDeleteEncryptedCopyAfterHandoff({ largeDownload: true, outcome: "complete" }),
       false
     );
@@ -464,7 +476,9 @@ describe("大文件导出流式解密", () => {
     assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /已改为/);
     assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /仍会保留/);
     assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /点「确定」后才会从 gitbb 移除/);
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /取消、失败或未保存则不会移除|未保存则不会移除/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /不会移除/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /点保存之前|没能开始保存/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /交给系统|一旦/);
     assert.match(EXPORT_REMOVE_NOTE, /会立刻从 gitbb 里移除/);
     assert.notEqual(EXPORT_LARGE_KEEP_NOTE, EXPORT_LARGE_DOWNLOAD_NOTE);
 
@@ -703,8 +717,14 @@ describe("大文件导出流式解密", () => {
     assert.match(startFn, /type:\s*"ready"/);
     assert.match(startFn, /plainFile/);
     const saveFn = extractTopLevelFunction(app, "confirmLargeExportShare");
-    assert.equal(/removeTransferredLargeExport/.test(saveFn), false);
+    const clickAt = saveFn.indexOf("link.click()");
+    const removeAt = saveFn.indexOf("removeTransferredLargeExport");
+    assert.ok(clickAt >= 0 && removeAt > clickAt);
+    assert.match(saveFn, /userSave:\s*true/);
+    assert.match(saveFn, /keepPlain:\s*true/);
     assert.equal(/navigator\.share/.test(saveFn), false);
+    const cancelFn = extractTopLevelFunction(app, "cancelExportStream");
+    assert.equal(/removeTransferredLargeExport|performDelete/.test(cancelFn), false);
 
     const renderFn = extractTopLevelFunction(app, "renderExportStreamSheet");
     assert.equal(/removeTransferredLargeExport\(sess\)/.test(renderFn), false);
