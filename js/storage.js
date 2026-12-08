@@ -135,19 +135,100 @@ async function getDir(name, create = true) {
   return root.getDirectoryHandle(name, { create });
 }
 
-async function opfsWrite(dirName, fileName, source) {
-  const dir = await getDir(dirName, true);
-  const fh = await dir.getFileHandle(fileName, { create: true });
-  const writable = await fh.createWritable();
-  try {
-    if (typeof source === "function") {
-      await source(writable);
-    } else {
-      await writable.write(source);
+let writeWorker = null;
+let writeSeq = 0;
+let writeQueue = Promise.resolve();
+
+function getWriteWorker() {
+  if (typeof Worker !== "function") return null;
+  if (!writeWorker) {
+    try {
+      writeWorker = new Worker(new URL("./opfs-write-worker.js", import.meta.url));
+    } catch {
+      return null;
     }
-  } finally {
-    await writable.close();
   }
+  return writeWorker;
+}
+
+function askWriteWorker(fields, transfer) {
+  const worker = getWriteWorker();
+  if (!worker) return Promise.resolve({ ok: false, message: "no-worker" });
+  const id = ++writeSeq;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      worker.removeEventListener("message", onMessage);
+      resolve({ ok: false, message: "timeout" });
+    }, 600000);
+    const onMessage = (event) => {
+      if (event.data?.id !== id) return;
+      clearTimeout(timer);
+      worker.removeEventListener("message", onMessage);
+      resolve(event.data || { ok: false });
+    };
+    worker.addEventListener("message", onMessage);
+    try {
+      worker.postMessage({ id, ...fields }, transfer || []);
+    } catch (err) {
+      clearTimeout(timer);
+      worker.removeEventListener("message", onMessage);
+      resolve({ ok: false, message: String(err?.message || err) });
+    }
+  });
+}
+
+function withWriteLock(task) {
+  const run = writeQueue.then(task, task);
+  writeQueue = run.then(
+    () => {},
+    () => {}
+  );
+  return run;
+}
+
+async function chunkBuffer(chunk) {
+  if (chunk == null) return new ArrayBuffer(0);
+  if (chunk instanceof ArrayBuffer) return chunk;
+  if (ArrayBuffer.isView(chunk)) {
+    const copy = new Uint8Array(chunk.byteLength);
+    copy.set(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+    return copy.buffer;
+  }
+  if (typeof chunk.arrayBuffer === "function") return chunk.arrayBuffer();
+  throw new Error("无法写入");
+}
+
+async function syncWriteSource(parts, name, source) {
+  const opened = await askWriteWorker({ op: "open", parts, name });
+  if (!opened?.ok) throw new Error(opened?.message || "无法写入本机文件");
+  try {
+    const writeChunk = async (chunk) => {
+      const buffer = await chunkBuffer(chunk);
+      const result = await askWriteWorker({ op: "write", buffer }, [buffer]);
+      if (!result?.ok) throw new Error(result?.message || "写入失败");
+    };
+    if (typeof source === "function") {
+      await source({
+        write: writeChunk,
+        close: async () => {},
+      });
+    } else {
+      await writeChunk(source);
+    }
+    const closed = await askWriteWorker({ op: "close" });
+    if (!closed?.ok) throw new Error(closed?.message || "写入失败");
+  } catch (err) {
+    try {
+      await askWriteWorker({ op: "abort" });
+    } catch {
+      /* 半截文件清不掉也要把原来的错误抛回去 */
+    }
+    throw err;
+  }
+}
+
+async function opfsWrite(dirName, fileName, source) {
+  await withWriteLock(() => syncWriteSource([dirName], fileName, source));
 }
 
 async function opfsRead(dirName, fileName) {
@@ -321,22 +402,13 @@ async function opfsExportDir(tempId, create = true) {
 }
 
 async function opfsWriteExport(tempId, fileName, source) {
-  const dir = await opfsExportDir(tempId, true);
-  const fh = await dir.getFileHandle(fileName, { create: true });
-  const writable = await fh.createWritable({ keepExistingData: false });
   try {
-    if (typeof source === "function") {
-      await source(writable);
-    } else {
-      await writable.write(source);
-    }
-    await writable.close();
+    await withWriteLock(() => syncWriteSource(["exports", tempId], fileName, source));
   } catch (err) {
-    // close() 会把写到一半的明文提交下来。失败或取消时丢掉这份，不留第二份。
     try {
-      if (typeof writable.abort === "function") await writable.abort();
+      await askWriteWorker({ op: "abort" });
     } catch {
-      /* 已经结束就不再提交半份明文 */
+      /* 失败时丢掉半截明文 */
     }
     throw err;
   }
@@ -808,22 +880,12 @@ async function releaseOpfsFile(parts, name, intent) {
     if (err && (err.name === "NotFoundError" || err.name === "TypeError")) return;
     throw err;
   }
-  let fileHandle;
   try {
-    fileHandle = await dir.getFileHandle(name, { create: false });
+    await dir.removeEntry(name);
   } catch (err) {
     if (err && (err.name === "NotFoundError" || err.name === "TypeError")) return;
     throw err;
   }
-  if (typeof fileHandle.createWritable === "function") {
-    const writable = await fileHandle.createWritable({ keepExistingData: false });
-    try {
-      if (typeof writable.truncate === "function") await writable.truncate(0);
-    } finally {
-      await writable.close();
-    }
-  }
-  await dir.removeEntry(name);
 }
 
 async function emptyThenRemoveOpfsFile(parts, name) {

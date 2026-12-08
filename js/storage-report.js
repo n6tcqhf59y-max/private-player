@@ -96,6 +96,9 @@ export function storageReportSummary(snapshot, format) {
     lines.push(`WebKit 持久存储约 ${human(snapshot.webkitPersistent.usage, format)}`);
   }
   lines.push("本页看不到 Safari 设置里的网站数据，只能看到下面这些");
+  lines.push(
+    "设置里 Safari 如果远大于上面的数字，多出来的是系统临时文件，重新打开删不掉。先导出加密备份，再在「iPhone 储存空间」里点 Safari浏览器，清掉文稿与数据，然后从备份恢复。"
+  );
   return lines;
 }
 

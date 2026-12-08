@@ -35,6 +35,7 @@ describe("本机存储核对", () => {
     assert.match(text, /本页能看到的合计约 1\.0 KB（1070 字节）/);
     assert.match(text, /浏览器 storage\.estimate 约 2\.0 KB（2000 字节），比本页能列出的多 930 B（930 字节）/);
     assert.match(text, /本页看不到 Safari 设置里的网站数据，只能看到下面这些/);
+    assert.match(text, /清掉文稿与数据/);
     assert.match(text, /加密视频 videos\/：1000 B（1000 字节），1 个文件/);
     assert.match(text, /缩略图 thumbs\/：10 B（10 字节），1 个文件/);
     assert.match(text, /本站占用 storage\.estimate：2\.0 KB（2000 字节）/);
@@ -65,15 +66,15 @@ describe("本机存储核对", () => {
     assert.match(text, /清掉本站网站数据/);
   });
 
-  it("打开时先核对，这一版不删除多余文件，也不删加密视频", () => {
+  it("打开时不再弹出存储占用，测量本身也不删除文件", () => {
     const app = readFileSync(new URL("js/app.js", root), "utf8");
     const storage = readFileSync(new URL("js/storage.js", root), "utf8");
-    const reportFn = app.slice(app.indexOf("async function showStorageReport"), app.indexOf("async function boot"));
-    assert.match(reportFn, /measureSiteStorage/);
-    assert.match(reportFn, /storageReportSummary/);
-    assert.match(reportFn, /storageReportDetail/);
-    assert.match(reportFn, /storage-report-summary/);
-    assert.equal(/releaseTempPlaintext|removeEntry|caches\.delete|deleteExportPlain|deleteEncryptedVideo/.test(reportFn), false);
+    assert.equal(app.includes("showStorageReport"), false);
+    assert.equal(app.includes("本机存储核对"), false);
+    const boot = app.slice(app.indexOf("async function boot"));
+    assert.equal(/showStorageReport|measureSiteStorage|storageReportSummary/.test(boot), false);
+    assert.match(boot, /maybeShowAppUpdate/);
+    assert.equal(/sweepLegacyExports|maybeCleanupTempPlaintext|releaseTempPlaintext/.test(boot), false);
     const measure = storage.slice(storage.indexOf("export async function measureSiteStorage"));
     assert.match(measure, /usageDetails/);
     assert.match(measure, /indexedDB/);
@@ -82,9 +83,6 @@ describe("本机存储核对", () => {
     assert.match(measure, /webkitTemporaryStorage/);
     assert.match(measure, /getRegistrations/);
     assert.equal(/removeEntry|caches\.delete|idbDelete|deleteExportPlain|deleteEncryptedVideo/.test(measure), false);
-    const boot = app.slice(app.indexOf("async function boot"));
-    assert.match(boot, /showStorageReport/);
-    assert.equal(/sweepLegacyExports|maybeCleanupTempPlaintext|releaseTempPlaintext/.test(boot), false);
     const sw = readFileSync(new URL("sw.js", root), "utf8");
     const activate = sw.slice(sw.indexOf('self.addEventListener("activate"'), sw.indexOf('self.addEventListener("fetch"'));
     assert.match(activate, /caches\.delete/);

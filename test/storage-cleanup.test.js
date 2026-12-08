@@ -81,8 +81,8 @@ describe("进应用时清掉明文暂存", () => {
       storage.indexOf("async function releaseOpfsFile"),
       storage.indexOf("export async function releaseTempPlaintext")
     );
-    assert.match(release, /truncate\(0\)/);
-    assert.ok(release.indexOf("truncate(0)") < release.indexOf("removeEntry"));
+    assert.equal(release.includes("createWritable"), false);
+    assert.match(release, /removeEntry/);
     const sweep = storage.slice(
       storage.indexOf("export async function sweepLegacyExports"),
       storage.indexOf("export async function loadDiag")
@@ -102,7 +102,7 @@ describe("进应用时清掉明文暂存", () => {
     assert.match(ui, /releaseTempPlaintext/);
     assert.equal(/deleteEncryptedVideo/.test(ui), false);
     const boot = app.slice(app.indexOf("async function boot"));
-    assert.match(boot, /showStorageReport/);
+    assert.equal(boot.includes("showStorageReport"), false);
     assert.equal(/sweepLegacyExports|maybeCleanupTempPlaintext|releaseTempPlaintext/.test(boot), false);
   });
 
@@ -154,9 +154,15 @@ describe("进应用时清掉明文暂存", () => {
       storage.indexOf("async function releaseOpfsFile"),
       storage.indexOf("async function emptyThenRemoveOpfsFile")
     );
-    assert.match(release, /truncate\(0\)/);
-    assert.ok(release.indexOf("truncate(0)") < release.indexOf("removeEntry"));
+    assert.equal(release.includes("createWritable"), false);
+    assert.match(release, /askReleaseWorker/);
+    assert.match(release, /removeEntry/);
     assert.match(release, /opfsReleaseAllowed/);
+    const writer = readFileSync(new URL("js/opfs-write-worker.js", root), "utf8");
+    assert.match(writer, /createSyncAccessHandle/);
+    assert.match(writer, /truncate\(0\)/);
+    assert.equal(/createWritable\(/.test(writer), false);
+    assert.equal(storage.includes("createWritable"), false);
     const video = storage.slice(
       storage.indexOf("export async function deleteEncryptedVideo"),
       storage.indexOf("export async function writeEncryptedThumb")
@@ -175,11 +181,11 @@ describe("进应用时清掉明文暂存", () => {
     assert.match(plain, /walkExports/);
   });
 
-  it("解锁后清残留和旧缓存，核对页本身不删文件", () => {
+  it("解锁后清残留和旧缓存，不删目录里的加密视频", () => {
     const app = readFileSync(new URL("js/app.js", root), "utf8");
     const after = app.slice(app.indexOf("async function afterUnlock"), app.indexOf("async function unlockWithPassword"));
     assert.match(after, /reclaimUnusedStorage/);
-    const reclaim = app.slice(app.indexOf("async function reclaimUnusedStorage"), app.indexOf("async function showStorageReport"));
+    const reclaim = app.slice(app.indexOf("async function reclaimUnusedStorage"), app.indexOf("async function boot"));
     assert.match(reclaim, /sweepLegacyExports/);
     assert.match(reclaim, /releaseOrphanMedia/);
     assert.match(reclaim, /dropRedundantIdbBlobs/);

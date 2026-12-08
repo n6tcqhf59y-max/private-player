@@ -27,7 +27,6 @@ import {
   cleanupDoneText,
   cleanupStatusText,
 } from "./storage-cleanup.js";
-import { storageReportDetail, storageReportSummary } from "./storage-report.js";
 import {
   kvGet,
   kvSet,
@@ -45,7 +44,6 @@ import {
   readExportPlain,
   deleteExportPlain,
   collectTempPlaintext,
-  measureSiteStorage,
   releaseTempPlaintext,
   requestPersist,
   storageEstimate,
@@ -3993,62 +3991,6 @@ async function maybeCleanupTempPlaintext() {
   });
 }
 
-async function showStorageReport() {
-  if (exportWorkActive()) return false;
-  showProgress("正在核对存储", "正在读取本机占用", 0);
-  let snapshot = null;
-  try {
-    snapshot = await measureSiteStorage((text) => showProgress("正在核对存储", text, 0));
-  } catch (err) {
-    hideProgress();
-    openSheet({
-      title: "存储核对失败",
-      body: String(err?.message || err || "读不到本机占用"),
-      actions: [
-        {
-          label: "知道了",
-          className: "btn-primary",
-          onClick: () => {
-            void maybeShowAppUpdate();
-          },
-        },
-      ],
-    });
-    return true;
-  }
-  hideProgress();
-  const summary = storageReportSummary(snapshot, formatBytes);
-  const wrap = document.createElement("div");
-  wrap.className = "storage-report";
-  for (const line of summary) {
-    const p = document.createElement("p");
-    p.className = "storage-report-summary";
-    p.textContent = line;
-    wrap.append(p);
-  }
-  const pre = document.createElement("pre");
-  pre.className = "storage-report-detail";
-  pre.tabIndex = 0;
-  pre.setAttribute("role", "region");
-  pre.setAttribute("aria-label", "逐项占用");
-  pre.textContent = storageReportDetail(snapshot, formatBytes);
-  wrap.append(pre);
-  openSheet({
-    title: "本机存储核对",
-    body: wrap,
-    actions: [
-      {
-        label: "知道了",
-        className: "btn-primary",
-        onClick: () => {
-          void maybeShowAppUpdate();
-        },
-      },
-    ],
-  });
-  return true;
-}
-
 async function boot() {
   bindEvents();
   if (!(await isSecureAppContext())) {
@@ -4094,13 +4036,7 @@ async function boot() {
   } else {
     showGate("unlock");
   }
-  let reported = false;
-  try {
-    reported = await showStorageReport();
-  } catch {
-    /* 核对失败不阻断打开 */
-  }
-  if (!reported) void maybeShowAppUpdate();
+  void maybeShowAppUpdate();
 }
 
 boot();
