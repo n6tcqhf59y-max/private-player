@@ -29,8 +29,6 @@ import {
   writeEncryptedVideo,
   readEncryptedVideo,
   deleteEncryptedVideo,
-  writeEncryptedThumb,
-  readEncryptedThumb,
   deleteEncryptedThumb,
   writeExportPlain,
   readExportPlain,
@@ -114,7 +112,7 @@ import {
   exportStreamStatusLines,
   exportFailText,
   isExportStreamTerminal,
-  isShareActivationError,
+  largePlainKeepMs,
   syntheticPlainBytes,
   randomToken16,
   shouldShareExportFiles,
@@ -163,7 +161,6 @@ const state = {
   webauthn: null,
   prfSupport: "no",
   unlocked: false,
-  thumbUrls: new Map(),
   playQueue: null,
   shuffleMode: false,
   videoObjectUrl: null,
@@ -363,11 +360,6 @@ function dropKeys() {
   state.catalog = emptyCatalog();
 }
 
-function revokeThumbs() {
-  for (const url of state.thumbUrls.values()) URL.revokeObjectURL(url);
-  state.thumbUrls.clear();
-}
-
 function stopPlayback() {
   const video = $("playerVideo");
   clearPlayMedia(video);
@@ -459,7 +451,6 @@ async function lock(_reason) {
     return;
   }
   stopPlayback();
-  revokeThumbs();
   dropKeys();
   clearIdleTimer();
   closeOverlay();
@@ -495,7 +486,6 @@ async function afterUnlock() {
   state.unlocked = true;
   await loadCatalog();
   await sweepIncompleteImports();
-  await loadThumbnails();
   try {
     const result = await requestPersist();
     state.persist = result;
@@ -988,96 +978,6 @@ function isVideoFile(file) {
   return /\.(mp4|mov|m4v|mkv|webm|hevc|avi)$/i.test(file.name || "");
 }
 
-function captureThumb(file, timeoutMs = 8000) {
-  return new Promise((resolve) => {
-    const url = URL.createObjectURL(file);
-    const video = document.createElement("video");
-    video.muted = true;
-    video.playsInline = true;
-    video.setAttribute("playsinline", "");
-    video.setAttribute("webkit-playsinline", "");
-    video.preload = (Number(file?.size) || 0) >= 1024 * 1024 * 1024 ? "metadata" : "auto";
-    let settled = false;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      URL.revokeObjectURL(url);
-      video.removeAttribute("src");
-      video.load();
-      resolve(result);
-    };
-    const timer = setTimeout(() => {
-      finish({
-        blob: null,
-        duration: Number.isFinite(video.duration) ? video.duration : null,
-      });
-    }, timeoutMs);
-    const snap = () => {
-      const duration = Number.isFinite(video.duration) ? video.duration : null;
-      try {
-        if (!video.videoWidth) {
-          finish({ blob: null, duration });
-          return;
-        }
-        const w = 480;
-        const h = 270;
-        const canvas = document.createElement("canvas");
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext("2d");
-        const vw = video.videoWidth;
-        const vh = video.videoHeight;
-        const scale = Math.max(w / vw, h / vh);
-        const dw = vw * scale;
-        const dh = vh * scale;
-        ctx.drawImage(video, (w - dw) / 2, (h - dh) / 2, dw, dh);
-        canvas.toBlob((blob) => finish({ blob, duration }), "image/jpeg", 0.8);
-      } catch {
-        finish({
-          blob: null,
-          duration: Number.isFinite(video.duration) ? video.duration : null,
-        });
-      }
-    };
-    video.addEventListener("loadeddata", () => {
-      const duration = Number.isFinite(video.duration) ? video.duration : null;
-      const target = duration && duration > 1 ? Math.min(1, duration * 0.08) : 0;
-      if (target > 0) {
-        video.addEventListener("seeked", snap, { once: true });
-        try {
-          video.currentTime = target;
-        } catch {
-          snap();
-        }
-      } else {
-        snap();
-      }
-    });
-    video.addEventListener("error", () => finish({ blob: null, duration: null }));
-    video.src = url;
-  });
-}
-
-async function loadThumbnails() {
-  revokeThumbs();
-  for (const item of state.catalog.videos) {
-    if (!item.hasThumb) continue;
-    try {
-      const enc = await readEncryptedThumb(item.id);
-      if (!enc) continue;
-      const packed = new Uint8Array(await enc.arrayBuffer());
-      const plain = await decryptBytes(state.dekKey, packed);
-      packed.fill(0);
-      const blob = new Blob([plain], { type: "image/jpeg" });
-      plain.fill(0);
-      state.thumbUrls.set(item.id, URL.createObjectURL(blob));
-    } catch {
-      /* 缩略图失败不影响播放 */
-    }
-  }
-}
-
 function fileGlyph() {
   const ph = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   ph.setAttribute("viewBox", "0 0 24 24");
@@ -1087,6 +987,19 @@ function fileGlyph() {
   path.setAttribute("fill", "currentColor");
   ph.append(path);
   return ph;
+}
+
+function fileRowMeta(titleText, subText) {
+  const meta = document.createElement("div");
+  meta.className = "card-meta";
+  const title = document.createElement("div");
+  title.className = "card-title";
+  title.textContent = titleText;
+  const sub = document.createElement("div");
+  sub.className = "card-sub";
+  sub.textContent = subText;
+  meta.append(title, sub);
+  return meta;
 }
 
 function renderLibrary() {
@@ -1099,19 +1012,10 @@ function renderLibrary() {
     const shuffle = document.createElement("button");
     shuffle.type = "button";
     shuffle.className = "card shuffle-card";
-    const thumb = document.createElement("div");
-    thumb.className = "card-thumb";
-    thumb.append(fileGlyph());
-    const meta = document.createElement("div");
-    meta.className = "card-meta";
-    const title = document.createElement("div");
-    title.className = "card-title";
-    title.textContent = "随机";
-    const sub = document.createElement("div");
-    sub.className = "card-sub";
-    sub.textContent = `全部 ${videos.length} 个文件`;
-    meta.append(title, sub);
-    shuffle.append(thumb, meta);
+    const icon = document.createElement("div");
+    icon.className = "card-thumb";
+    icon.append(fileGlyph());
+    shuffle.append(icon, fileRowMeta("随机", `全部 ${videos.length} 个文件`));
     shuffle.addEventListener("click", () => playFromLibrary(null, true));
     grid.append(shuffle);
   }
@@ -1119,23 +1023,12 @@ function renderLibrary() {
     const card = document.createElement("button");
     card.type = "button";
     card.className = "card";
-    const thumb = document.createElement("div");
-    thumb.className = "card-thumb";
-    const url = state.thumbUrls.get(item.id);
-    if (url) {
-      const img = document.createElement("img");
-      img.alt = "";
-      img.src = url;
-      thumb.append(img);
-    } else {
-      thumb.append(fileGlyph());
-    }
-    if (item.duration) {
-      const dur = document.createElement("span");
-      dur.className = "duration";
-      dur.textContent = formatDuration(item.duration);
-      thumb.append(dur);
-    }
+    const icon = document.createElement("div");
+    icon.className = "card-thumb";
+    icon.append(fileGlyph());
+    const sizeText = formatBytes(item.size);
+    const subText = item.duration ? `${sizeText} · ${formatDuration(item.duration)}` : sizeText;
+    const meta = fileRowMeta(item.name || "未命名视频", subText);
     const del = document.createElement("button");
     del.type = "button";
     del.className = "card-delete";
@@ -1146,24 +1039,15 @@ function renderLibrary() {
       ev.stopPropagation();
       confirmDelete(item);
     });
-    thumb.append(del);
-    const meta = document.createElement("div");
-    meta.className = "card-meta";
-    const title = document.createElement("div");
-    title.className = "card-title";
-    title.textContent = item.name || "未命名视频";
-    const sub = document.createElement("div");
-    sub.className = "card-sub";
-    sub.textContent = formatBytes(item.size);
-    meta.append(title, sub);
     if (state.selecting) {
       card.classList.toggle("is-selected", state.selected.has(item.id));
       const mark = document.createElement("span");
       mark.className = "select-mark";
       mark.textContent = state.selected.has(item.id) ? "✓" : "";
-      thumb.append(mark);
+      card.append(mark, icon, meta, del);
+    } else {
+      card.append(icon, meta, del);
     }
-    card.append(thumb, meta);
     card.addEventListener("click", () => {
       if (state.selecting) {
         if (state.selected.has(item.id)) state.selected.delete(item.id);
@@ -1429,11 +1313,6 @@ async function performDelete(item, cause) {
   try {
     await deleteEncryptedVideo(item.id);
     await deleteEncryptedThumb(item.id);
-    const thumbUrl = state.thumbUrls.get(item.id);
-    if (thumbUrl) {
-      URL.revokeObjectURL(thumbUrl);
-      state.thumbUrls.delete(item.id);
-    }
     state.catalog.videos = state.catalog.videos.filter((video) => video.id !== item.id);
     await persistCatalog();
     renderLibrary();
@@ -1808,35 +1687,73 @@ function releaseExportStreamTransport() {
   }
 }
 
+function releaseDownloadUrls(urls) {
+  for (const url of urls || []) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      /* 忽略 */
+    }
+  }
+}
+
 /**
- * 大文件交接：解密暂存就绪后走 Web Share（系统「存储到文件」），
- * 不再用 iframe / a[_blank] 直出下载（那种会卡在无关闭的系统预览）。
+ * 大文件不走 Web Share。
+ * iPhone 对超过 32MB 的 video/* 调用 navigator.share 会把明文拷进内存并杀掉页面，
+ * 或者打开视频预览，把「在百度网盘打开」放在「存储到文件」前面。
+ * 明文已经在 OPFS 上。slice 只改类型，不复制字节。点击必须同步，所以 File 在解密结束时已经取好。
+ * 不用 target=_blank，也不用 iframe，避免再打开关不掉的预览页。
  */
-async function openExportStreamHandoff(sess = state.exportStream) {
-  if (!sess?.tempPlainId || !sess?.fileName) {
-    throw Object.assign(new Error("NO_TEMP"), { code: "NO_TEMP" });
+function confirmLargeExportShare() {
+  const sess = state.exportStream;
+  if (!sess || sess.state !== "ready" || !sess.plainFile) return;
+  if (shouldShareExportFiles([sess.plainFile])) {
+    toast("这个文件没有按大文件保存，请重试");
+    return;
   }
-  const file = await readExportPlain(sess.tempPlainId, { fileName: sess.fileName });
-  if (!file) {
-    throw Object.assign(new Error("NO_TEMP"), { code: "NO_TEMP" });
-  }
-  // 大文件故意不走 shouldShareExportFiles 的 32MiB 上限：明文已在 OPFS，分享用磁盘 File。
-  if (!canShareFiles([file])) {
-    throw Object.assign(new Error("NO_SHARE"), { code: "NO_SHARE" });
-  }
-  state.exportShareActive = true;
-  try {
-    await navigator.share(shareFilesPayload([file]));
-  } finally {
-    state.exportShareActive = false;
-  }
+  const name = sess.fileName || "export.bin";
+  const typed = sess.plainFile.slice(0, sess.plainFile.size, exportLargeDownloadMime());
+  const url = URL.createObjectURL(typed);
+  if (!sess.downloadUrls) sess.downloadUrls = [];
+  sess.downloadUrls.push(url);
+  sess.downloadUrl = url;
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.rel = "noopener";
+  link.className = "export-download-link";
+  document.body.append(link);
+  link.click();
+  link.remove();
+  sess.downloadStarted = true;
+  bumpActivity();
+  renderExportStreamSheet();
+  toast("已开始保存。请到「文件」App 的「下载」里查看。");
+}
+
+function closeLargePlainDownload() {
+  const sess = state.exportStream;
+  if (!sess) return;
+  const urls = [...(sess.downloadUrls || [])];
+  const tempId = sess.tempPlainId;
+  const keepMs = largePlainKeepMs(sess.plainSize);
+  sess.tempPlainId = null;
+  sess.plainFile = null;
+  sess.downloadUrl = null;
+  sess.downloadUrls = [];
+  endExportStreamSession("done");
+  setTimeout(() => {
+    releaseDownloadUrls(urls);
+    if (tempId) deleteExportPlain(tempId).catch(() => {});
+  }, keepMs);
+  continueLargeExportBatch();
 }
 
 /** 从系统预览/后台回到前台时，把完成态面板再亮出来，避免只能划掉后台。 */
 function restoreExportStreamSheetIfNeeded() {
   const sess = state.exportStream;
   if (!sess) return;
-  if (!isExportStreamTerminal(sess.state) && sess.state !== "stalled") return;
+  if (!isExportStreamTerminal(sess.state) && sess.state !== "stalled" && sess.state !== "ready") return;
   sess.sheetHidden = false;
   renderExportStreamSheet();
 }
@@ -1886,11 +1803,19 @@ function renderExportStreamSheet() {
       keepOpen: true,
       onClick: () => confirmLargeExportShare(),
     });
-    actions.push({
-      label: "取消",
-      className: "btn-ghost",
-      onClick: () => cancelExportStream("user-cancel"),
-    });
+    if (sess.downloadStarted) {
+      actions.push({
+        label: "完成",
+        className: "btn-ghost",
+        onClick: () => closeLargePlainDownload(),
+      });
+    } else {
+      actions.push({
+        label: "取消",
+        className: "btn-ghost",
+        onClick: () => cancelExportStream("user-cancel"),
+      });
+    }
   } else if (sess.state === "stalled") {
     actions.push({
       label: "重试",
@@ -1948,57 +1873,6 @@ function renderExportStreamSheet() {
   });
 }
 
-async function finishLargeExportShareSuccess(sess) {
-  if (!sess) return;
-  const sid = sess.sid;
-  sess.saveConfirmed = true;
-  applyExportStreamEvent({
-    type: "end",
-    outcome: "complete",
-    sent: sess.plainSize,
-    at: Date.now(),
-  });
-  releaseExportStreamTransport();
-  await removeTransferredLargeExport(state.exportStream || sess);
-  if (state.exportStream && state.exportStream.sid === sid) {
-    state.exportStream.sheetHidden = false;
-  }
-  bumpActivity();
-  renderExportStreamSheet();
-}
-
-async function confirmLargeExportShare() {
-  const sess = state.exportStream;
-  if (!sess || sess.state !== "ready" || !sess.tempPlainId) return;
-  const sid = sess.sid;
-  try {
-    await openExportStreamHandoff(sess);
-  } catch (err) {
-    if (!state.exportStream || state.exportStream.sid !== sid) return;
-    if (err?.name === "AbortError") {
-      // 系统分享已弹出但用户取消：文件保留，仍可再点保存。
-      renderExportStreamSheet();
-      return;
-    }
-    if (isShareActivationError(err)) {
-      toast("请再点一次「保存到文件」");
-      renderExportStreamSheet();
-      return;
-    }
-    const code = err?.code === "NO_SHARE" ? "no-share" : err?.code === "NO_TEMP" ? "enc-missing" : "no-share";
-    const temp = state.exportStream.tempPlainId;
-    state.exportStream.tempPlainId = null;
-    if (temp) deleteExportPlain(temp).catch(() => {});
-    applyExportStreamEvent({ type: "fail", failReason: code, at: Date.now() });
-    state.exportStream.sheetHidden = false;
-    releaseExportStreamTransport();
-    renderExportStreamSheet();
-    return;
-  }
-  if (!state.exportStream || state.exportStream.sid !== sid) return;
-  await finishLargeExportShareSuccess(state.exportStream);
-}
-
 async function cancelExportStream(reason = "user-cancel") {
   const sess = state.exportStream;
   if (!sess) return;
@@ -2016,11 +1890,19 @@ async function cancelExportStream(reason = "user-cancel") {
   } catch {
     /* 忽略 */
   }
+  const urls = [...(sess.downloadUrls || [])];
   const tempId = sess.tempPlainId;
+  const keepMs = sess.downloadStarted ? largePlainKeepMs(sess.plainSize) : 0;
   sess.tempPlainId = null;
-  if (tempId) {
-    deleteExportPlain(tempId).catch(() => {});
-  }
+  sess.plainFile = null;
+  sess.downloadUrl = null;
+  sess.downloadUrls = [];
+  const releasePlain = () => {
+    releaseDownloadUrls(urls);
+    if (tempId) deleteExportPlain(tempId).catch(() => {});
+  };
+  if (keepMs > 0) setTimeout(releasePlain, keepMs);
+  else releasePlain();
   applyExportStreamEvent({
     type: reason === "lock" ? "lock" : "cancel",
     failReason: reason,
@@ -2361,58 +2243,41 @@ async function startLargeExportStream(item) {
       return;
     }
 
-    // 解密完成：先尽量自动打开系统分享；iOS 长任务后常因用户激活过期失败，
-    // 那时进入 ready，保留暂存，让用户点「保存到文件」再 share（不要误报传输中断）。
+    // 解密完成停在 ready。不要在这里 share：长任务之后没有用户激活，
+    // 而且大视频的 Web Share 会杀页或打开网盘预览。等用户点「保存到文件」。
+    const plainFile = await readExportPlain(tempId, { fileName });
+    if (!state.exportStream || state.exportStream.sid !== sid) return;
+    if (!plainFile || plainFile.size !== header.originalSize) {
+      const temp = state.exportStream.tempPlainId;
+      state.exportStream.tempPlainId = null;
+      if (temp) deleteExportPlain(temp).catch(() => {});
+      applyExportStreamEvent({ type: "fail", failReason: "no-opfs", at: Date.now() });
+      state.exportStream.sheetHidden = false;
+      releaseExportStreamTransport();
+      renderExportStreamSheet();
+      return;
+    }
     applyExportStreamEvent({ type: "started", at: Date.now() });
     applyExportStreamEvent({
       type: "progress",
       sent: header.originalSize,
       at: Date.now(),
     });
-    if (!state.exportStream.sheetHidden) renderExportStreamSheet();
-    try {
-      await openExportStreamHandoff(state.exportStream);
-    } catch (err) {
-      if (!state.exportStream || state.exportStream.sid !== sid) return;
-      if (err?.name === "AbortError") {
-        const temp = state.exportStream.tempPlainId;
-        state.exportStream.tempPlainId = null;
-        if (temp) deleteExportPlain(temp).catch(() => {});
-        applyExportStreamEvent({ type: "cancel", failReason: "user-cancel", at: Date.now() });
-        state.exportStream.sheetHidden = false;
-        releaseExportStreamTransport();
-        renderExportStreamSheet();
-        return;
-      }
-      if (isShareActivationError(err)) {
-        // 激活过期：不删暂存、不标传输中断，改成一点即分享。
-        applyExportStreamEvent({
-          type: "ready",
-          sent: header.originalSize,
-          at: Date.now(),
-        });
-        state.exportStream.sheetHidden = false;
-        if (state.exportStreamTimers?.stall) {
-          clearInterval(state.exportStreamTimers.stall);
-          state.exportStreamTimers.stall = null;
-        }
-        renderExportStreamSheet();
-        return;
-      }
-      const temp = state.exportStream.tempPlainId;
-      state.exportStream.tempPlainId = null;
-      if (temp) deleteExportPlain(temp).catch(() => {});
-      const code = err?.code === "NO_SHARE" ? "no-share" : err?.code === "NO_TEMP" ? "enc-missing" : "no-share";
-      applyExportStreamEvent({ type: "fail", failReason: code, at: Date.now() });
-      state.exportStream.sheetHidden = false;
-      releaseExportStreamTransport();
-      renderExportStreamSheet();
-      return;
-    }
-
+    applyExportStreamEvent({
+      type: "ready",
+      sent: header.originalSize,
+      at: Date.now(),
+    });
     if (!state.exportStream || state.exportStream.sid !== sid) return;
-    // 自动分享成功 = 已保存信号；立刻整笔删库。
-    await finishLargeExportShareSuccess(state.exportStream);
+    state.exportStream.plainFile = plainFile;
+    state.exportStream.sheetHidden = false;
+    state.exportStream.downloadStarted = false;
+    state.exportStream.downloadUrls = [];
+    if (state.exportStreamTimers?.stall) {
+      clearInterval(state.exportStreamTimers.stall);
+      state.exportStreamTimers.stall = null;
+    }
+    renderExportStreamSheet();
   } catch (err) {
     if (!state.exportStream || state.exportStream.sid !== sid) return;
     const temp = state.exportStream.tempPlainId;
@@ -2715,15 +2580,6 @@ async function importFiles(fileList) {
       );
       const id = randomId();
       await rememberImportJob(id, file.size);
-      let duration = null;
-      let thumbBlob = null;
-      try {
-        const meta = await captureThumb(file, file.size >= 1024 * 1024 * 1024 ? 8000 : 8000);
-        duration = meta.duration;
-        thumbBlob = meta.blob;
-      } catch {
-        /* 缩略图可选 */
-      }
       try {
         await writeEncryptedVideo(
           id,
@@ -2754,14 +2610,6 @@ async function importFiles(fileList) {
         throw err;
       }
       const encFile = await readEncryptedVideo(id);
-      if (thumbBlob) {
-        const raw = new Uint8Array(await thumbBlob.arrayBuffer());
-        const encThumb = await encryptBytes(state.dekKey, raw);
-        raw.fill(0);
-        await writeEncryptedThumb(id, new Blob([encThumb], { type: "application/octet-stream" }));
-        const url = URL.createObjectURL(new Blob([thumbBlob], { type: "image/jpeg" }));
-        state.thumbUrls.set(id, url);
-      }
       state.catalog.videos.unshift({
         id,
         name: file.name || "未命名视频",
@@ -2772,8 +2620,8 @@ async function importFiles(fileList) {
           ? new Date(file.lastModified).toISOString()
           : new Date().toISOString(),
         importedAt: new Date().toISOString(),
-        duration,
-        hasThumb: Boolean(thumbBlob),
+        duration: null,
+        hasThumb: false,
       });
       await clearImportJob(id);
       await persistCatalog();
@@ -3106,21 +2954,12 @@ async function exportBackup() {
     for (const v of state.catalog.videos) {
       const encBlob = await readEncryptedVideo(v.id);
       if (!encBlob) throw new Error(`找不到「${v.name}」的加密文件`);
-      const item = {
+      items.push({
         id: v.id,
         encBlob,
         encSize: encBlob.size,
         hasThumb: false,
-      };
-      if (v.hasThumb) {
-        const thumbBlob = await readEncryptedThumb(v.id);
-        if (thumbBlob) {
-          item.hasThumb = true;
-          item.thumbBlob = thumbBlob;
-          item.thumbSize = thumbBlob.size;
-        }
-      }
-      items.push(item);
+      });
       i += 1;
       showProgress("正在打包加密备份", v.name, i / total);
     }
@@ -3246,9 +3085,6 @@ async function handleBackupFile(file) {
       const total = parsed.items.length || 1;
       for (const item of parsed.items) {
         await writeEncryptedVideo(item.id, item.encBlob);
-        if (item.hasThumb && item.thumbBlob) {
-          await writeEncryptedThumb(item.id, item.thumbBlob);
-        }
         i += 1;
         showProgress("正在写入本机", `${i} / ${parsed.items.length}`, i / total);
       }
@@ -3292,21 +3128,6 @@ async function handleBackupFile(file) {
         await encryptBlobChunked(state.dekKey, plain, (chunk) => writable.write(chunk));
       });
       const encFile = await readEncryptedVideo(newId);
-      let hasThumb = false;
-      if (item.hasThumb && item.thumbBlob) {
-        try {
-          const packed = new Uint8Array(await item.thumbBlob.arrayBuffer());
-          const thumbPlain = await decryptBytes(opened.dekKey, packed);
-          const reenc = await encryptBytes(state.dekKey, thumbPlain);
-          await writeEncryptedThumb(newId, new Blob([reenc]));
-          const url = URL.createObjectURL(new Blob([thumbPlain], { type: "image/jpeg" }));
-          state.thumbUrls.set(newId, url);
-          thumbPlain.fill(0);
-          hasThumb = true;
-        } catch {
-          hasThumb = false;
-        }
-      }
       state.catalog.videos.unshift({
         id: newId,
         name: meta.name || "恢复的视频",
@@ -3316,7 +3137,7 @@ async function handleBackupFile(file) {
         createdAt: meta.createdAt || new Date().toISOString(),
         importedAt: new Date().toISOString(),
         duration: meta.duration ?? null,
-        hasThumb,
+        hasThumb: false,
       });
       added += 1;
       void existingNames;
