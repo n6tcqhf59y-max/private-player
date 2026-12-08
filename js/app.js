@@ -23,6 +23,12 @@ import {
   shouldShowAppUpdate,
 } from "./app-update.js";
 import {
+  CLEANUP_DONE_TITLE,
+  CLEANUP_PROGRESS_TITLE,
+  cleanupDoneText,
+  cleanupStatusText,
+} from "./storage-cleanup.js";
+import {
   kvGet,
   kvSet,
   kvDelete,
@@ -39,6 +45,8 @@ import {
   writeExportPlain,
   readExportPlain,
   deleteExportPlain,
+  collectTempPlaintext,
+  releaseTempPlaintext,
   requestPersist,
   storageEstimate,
   loadSettings,
@@ -3918,6 +3926,53 @@ async function maybeShowAppUpdate() {
   });
 }
 
+async function maybeCleanupTempPlaintext() {
+  if (exportWorkActive()) return;
+  let found = null;
+  try {
+    found = await collectTempPlaintext();
+  } catch {
+    return;
+  }
+  const items = found?.items || [];
+  if (!items.length) return;
+  const usageBefore = (await storageEstimate())?.usage ?? null;
+  const totalBytes = items.reduce((sum, item) => sum + (Number(item.bytes) || 0), 0);
+  const totalCount = items.length;
+  const paint = (snap) => {
+    showProgress(CLEANUP_PROGRESS_TITLE, cleanupStatusText({ ...snap, format: formatBytes }), snap.ratio ?? 0);
+  };
+  paint({ doneBytes: 0, totalBytes, doneCount: 0, totalCount, failedCount: 0, ratio: 0 });
+  let result = { doneBytes: 0, failedCount: items.length };
+  try {
+    result = await releaseTempPlaintext(found, paint);
+  } catch {
+    /* 删到一半也把结果告诉用户 */
+  }
+  hideProgress();
+  if (exportWorkActive()) return;
+  const usageAfter = (await storageEstimate())?.usage ?? null;
+  openSheet({
+    title: CLEANUP_DONE_TITLE,
+    body: cleanupDoneText({
+      freedBytes: result?.doneBytes || 0,
+      failedCount: result?.failedCount || 0,
+      usageBefore,
+      usageAfter,
+      format: formatBytes,
+    }),
+    actions: [
+      {
+        label: "知道了",
+        className: "btn-primary",
+        onClick: () => {
+          void maybeShowAppUpdate();
+        },
+      },
+    ],
+  });
+}
+
 async function boot() {
   bindEvents();
   if (!(await isSecureAppContext())) {
@@ -3967,6 +4022,11 @@ async function boot() {
     showSecret("recover");
   } else {
     showGate("unlock");
+  }
+  try {
+    await maybeCleanupTempPlaintext();
+  } catch {
+    /* 清理失败不阻断打开 */
   }
   void maybeShowAppUpdate();
 }

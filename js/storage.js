@@ -3,6 +3,13 @@
  * 不向网络发送任何数据。
  */
 
+import {
+  cleanupRatio,
+  isProtectedOpfsPath,
+  isTempPlaintextIdbKey,
+  selectTempPlaintext,
+} from "./storage-cleanup.js";
+
 const DB_NAME = "private-player";
 const DB_VERSION = 1;
 const KV_STORE = "kv";
@@ -507,51 +514,9 @@ export function staleAppCacheNames(names) {
   return versions.filter((name) => name !== best);
 }
 
-/** 启动时清掉旧版大文件导出遗留的 OPFS exports/* 与 IDB export-plain:*。 */
+/** 只删旧的程序缓存。明文暂存改由打开时的清理来截断再删除，这里静默 unlink 不会让 Safari 的数字下降。 */
 export async function sweepLegacyExports() {
   let removed = 0;
-  if (await hasOPFS()) {
-    try {
-      const root = await navigator.storage.getDirectory();
-      let exportsDir;
-      try {
-        exportsDir = await root.getDirectoryHandle("exports", { create: false });
-      } catch {
-        exportsDir = null;
-      }
-      if (exportsDir) {
-        const names = [];
-        for await (const [name] of exportsDir.entries()) names.push(name);
-        for (const name of names) {
-          try {
-            await exportsDir.removeEntry(name, { recursive: true });
-            removed += 1;
-          } catch {
-            try {
-              await exportsDir.removeEntry(name);
-              removed += 1;
-            } catch {
-              /* 忽略单个失败 */
-            }
-          }
-        }
-      }
-    } catch {
-      /* OPFS 清扫失败不阻断启动 */
-    }
-  }
-  try {
-    const db = await openDb();
-    const keys = await idbReq(db.transaction(BLOB_STORE, "readonly").objectStore(BLOB_STORE).getAllKeys());
-    for (const key of keys || []) {
-      if (String(key).startsWith("export-plain:")) {
-        await idbDeleteBlob(key);
-        removed += 1;
-      }
-    }
-  } catch {
-    /* IDB 清扫失败不阻断 */
-  }
   if (typeof caches !== "undefined" && caches?.keys && caches?.delete) {
     try {
       const names = await caches.keys();
@@ -636,5 +601,195 @@ export async function listOrphanVideos(catalogIds) {
 export async function deleteOrphanVideo(id) {
   await deleteEncryptedVideo(id);
   await deleteEncryptedThumb(id);
+}
+
+async function readDirEntries(dir) {
+  const out = [];
+  if (typeof dir?.entries !== "function") return out;
+  for await (const entry of dir.entries()) {
+    if (Array.isArray(entry)) out.push({ name: String(entry[0]), handle: entry[1] });
+    else if (entry) out.push({ name: String(entry.name || ""), handle: entry });
+  }
+  return out;
+}
+
+function handleIsDirectory(handle) {
+  if (!handle) return false;
+  if (handle.kind === "directory") return true;
+  if (handle.kind === "file") return false;
+  return typeof handle.entries === "function" && typeof handle.getFile !== "function";
+}
+
+async function walkExports(dir, parts, files, directories) {
+  directories.push(parts);
+  for (const { name, handle } of await readDirEntries(dir)) {
+    if (!name || name === "." || name === "..") continue;
+    if (handleIsDirectory(handle)) {
+      await walkExports(handle, [...parts, name], files, directories);
+      continue;
+    }
+    let bytes = 0;
+    try {
+      if (typeof handle.getFile === "function") bytes = Number((await handle.getFile()).size) || 0;
+    } catch {
+      bytes = 0;
+    }
+    files.push({ parts, name, bytes });
+  }
+}
+
+export async function collectTempPlaintext() {
+  const opfsFiles = [];
+  const directories = [];
+  if (await hasOPFS()) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      try {
+        const exportsDir = await root.getDirectoryHandle("exports", { create: false });
+        await walkExports(exportsDir, ["exports"], opfsFiles, directories);
+      } catch {
+        /* 没有 exports */
+      }
+    } catch {
+      /* 列不出来就当没有 */
+    }
+  }
+  const idbBlobs = [];
+  try {
+    const db = await openDb();
+    const keys = await idbReq(db.transaction(BLOB_STORE, "readonly").objectStore(BLOB_STORE).getAllKeys());
+    for (const key of keys || []) {
+      if (!isTempPlaintextIdbKey(key)) continue;
+      let bytes = 0;
+      try {
+        const blob = await idbGetBlob(key);
+        bytes = Number(blob?.size) || 0;
+      } catch {
+        bytes = 0;
+      }
+      idbBlobs.push({ key: String(key), bytes });
+    }
+  } catch {
+    /* 没有内存库就不列 */
+  }
+  return { items: selectTempPlaintext({ opfsFiles, idbBlobs }), directories };
+}
+
+let releaseWorker = null;
+let releaseSeq = 0;
+
+function askReleaseWorker(parts, name) {
+  if (typeof Worker !== "function") return Promise.resolve({ ok: false });
+  if (!releaseWorker) {
+    try {
+      releaseWorker = new Worker(new URL("./opfs-release-worker.js", import.meta.url));
+    } catch {
+      return Promise.resolve({ ok: false });
+    }
+  }
+  const worker = releaseWorker;
+  const id = ++releaseSeq;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      worker.removeEventListener("message", onMessage);
+      try {
+        worker.terminate();
+      } catch {
+        /* 忽略 */
+      }
+      if (releaseWorker === worker) releaseWorker = null;
+      resolve({ ok: false });
+    }, 120000);
+    const onMessage = (event) => {
+      if (event.data?.id !== id) return;
+      clearTimeout(timer);
+      worker.removeEventListener("message", onMessage);
+      resolve(event.data || { ok: false });
+    };
+    worker.addEventListener("message", onMessage);
+    try {
+      worker.postMessage({ id, parts, name });
+    } catch {
+      clearTimeout(timer);
+      worker.removeEventListener("message", onMessage);
+      resolve({ ok: false });
+    }
+  });
+}
+
+async function emptyThenRemoveOpfsFile(parts, name) {
+  const path = [...(parts || []), name];
+  if (isProtectedOpfsPath(path) || parts?.[0] !== "exports") throw new Error("protected");
+  const released = await askReleaseWorker(parts, name);
+  if (released?.ok) return;
+  let dir = await navigator.storage.getDirectory();
+  for (const part of parts) {
+    dir = await dir.getDirectoryHandle(part, { create: false });
+  }
+  const fileHandle = await dir.getFileHandle(name, { create: false });
+  if (typeof fileHandle.createWritable === "function") {
+    const writable = await fileHandle.createWritable({ keepExistingData: false });
+    try {
+      if (typeof writable.truncate === "function") await writable.truncate(0);
+    } finally {
+      await writable.close();
+    }
+  }
+  await dir.removeEntry(name);
+}
+
+async function removeExportDirectories(directories) {
+  const sorted = [...(directories || [])].sort((a, b) => b.length - a.length);
+  for (const parts of sorted) {
+    if (!Array.isArray(parts) || parts[0] !== "exports" || isProtectedOpfsPath(parts)) continue;
+    try {
+      let parent = await navigator.storage.getDirectory();
+      const entryName = parts[parts.length - 1];
+      for (const part of parts.slice(0, -1)) {
+        parent = await parent.getDirectoryHandle(part, { create: false });
+      }
+      await parent.removeEntry(entryName);
+    } catch {
+      /* 还没空，或已经不在 */
+    }
+  }
+}
+
+export async function releaseTempPlaintext(found, onProgress) {
+  const items = found?.items || [];
+  const totalBytes = items.reduce((sum, item) => sum + (Number(item.bytes) || 0), 0);
+  const totalCount = items.length;
+  let doneBytes = 0;
+  let doneCount = 0;
+  let failedCount = 0;
+  const report = () => {
+    onProgress?.({
+      doneBytes,
+      totalBytes,
+      doneCount,
+      totalCount,
+      failedCount,
+      ratio: cleanupRatio({ doneBytes, totalBytes, doneCount, totalCount }),
+    });
+  };
+  report();
+  for (const item of items) {
+    try {
+      if (item.kind === "idb") {
+        if (!isTempPlaintextIdbKey(item.key)) throw new Error("protected");
+        await idbDeleteBlob(item.key);
+      } else {
+        await emptyThenRemoveOpfsFile(item.parts, item.name);
+      }
+      doneBytes += Number(item.bytes) || 0;
+      doneCount += 1;
+    } catch {
+      failedCount += 1;
+    }
+    report();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  await removeExportDirectories(found?.directories || []);
+  return { doneBytes, totalBytes, doneCount, totalCount, failedCount };
 }
 
