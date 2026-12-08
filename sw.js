@@ -110,9 +110,12 @@ function exportDownloadId(url) {
   const at = url.pathname.indexOf(marker);
   if (at < 0) return null;
   const rest = url.pathname.slice(at + marker.length);
-  if (!rest || rest.includes("/")) return null;
+  if (!rest) return null;
+  // 兼容旧路径 /export-download/SID 与新路径 /export-download/SID/视频.mp4（末段扩展名供 iOS 认类型）。
+  const sidPart = rest.split("/")[0];
+  if (!sidPart) return null;
   try {
-    return decodeURIComponent(rest);
+    return decodeURIComponent(sidPart);
   } catch {
     return null;
   }
@@ -362,6 +365,7 @@ async function handleExportDownload(event, url) {
     "Content-Disposition": contentDispositionAttachment(fileName),
     "Accept-Ranges": "bytes",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
   };
   const isPartial = Boolean(event.request.headers.get("range")) && !range.empty;
   if (isPartial) {

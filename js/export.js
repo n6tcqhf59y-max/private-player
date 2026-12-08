@@ -55,11 +55,16 @@ const PRESENTED = new Set(["share-resolved", "share-aborted", "download-triggere
 /** 超过此大小不用 Web Share，以免 iOS 把整段明文拷进内存杀页。 */
 export const EXPORT_SHARE_MAX_BYTES = 32 * 1024 * 1024;
 
-/** 大文件同源流式下载路径。id 现为会话 sid（按需解密直出），旧版曾用 tempPlainId。 */
-export function exportDownloadPath(tempId, token) {
+/** 大文件同源流式下载路径。id 现为会话 sid（按需解密直出），旧版曾用 tempPlainId。
+ * 第三段必须带真实扩展名（如 .mp4）：iOS 对无扩展名导航常把保存名改成「原名.mp4.html」并打开不可关闭的 HTML 预览。 */
+export function exportDownloadPath(tempId, token, fileName) {
   const id = encodeURIComponent(String(tempId || ""));
   const s = encodeURIComponent(String(token || ""));
-  return `./export-download/${id}?s=${s}`;
+  const raw = String(fileName || "export.bin").replace(/[/\\?#]/g, "_").trim() || "export.bin";
+  // 路径末段禁止落成 .html / .htm，否则系统仍会按网页预览。
+  const safe = /\.(html?|HTML?)$/.test(raw) ? `${raw}.bin` : raw;
+  const name = encodeURIComponent(safe);
+  return `./export-download/${id}/${name}?s=${s}`;
 }
 
 export const EXPORT_STREAM_TEMP_KEEP_MS = 30 * 60 * 1000;
