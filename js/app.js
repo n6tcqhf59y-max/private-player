@@ -297,7 +297,12 @@ function openSheet({ title, body, actions, center = true, onDismiss = null, pers
     btn.textContent = action.label;
     btn.addEventListener("click", async () => {
       if (action.keepOpen) {
-        await action.onClick?.();
+        try {
+          await action.onClick?.();
+        } catch {
+          // 弹层保持打开时出错不能静默，否则用户只会看到「点了没反应」。
+          toast("这一步没有完成，请再点一次");
+        }
         return;
       }
       const run = action.onClick;
@@ -2176,6 +2181,19 @@ async function startLargeExportStream(item) {
   };
 }
 
+
+async function filesForHandoff(exp) {
+  const entries =
+    exp.mode === "sequential" ? [exp.entries[exp.index]].filter(Boolean) : exp.entries || [];
+  const files = [];
+  for (const entry of entries) {
+    if (!exportEntryPlainReady(entry) || entry.session.phase !== "ready") return [];
+    const file = await materializeExportFile(entry);
+    if (!file) return [];
+    files.push(file);
+  }
+  return files;
+}
 
 async function handoffPlainExport(gen) {
 
