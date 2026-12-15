@@ -1394,7 +1394,10 @@ function confirmDelete(item) {
   lead.textContent = `将从本机删除「${name}」。删除后无法恢复，除非你有备份。`;
   const warn = document.createElement("p");
   warn.className = "alert alert-danger";
-  warn.textContent = `${PLAIN_EXPORT_WARNING}${exportSavePanelNote(item)}`;
+  // 这一档的保存说明写着「再到资料库点删除」，放进删除确认框会自相矛盾。保存面板仍用原文。
+  const panelNote =
+    largeExportDelivery(Number(item?.size) || 0) === "opfs-blob" ? "" : exportSavePanelNote(item);
+  warn.textContent = `${PLAIN_EXPORT_WARNING}${panelNote}`;
   wrap.append(lead, warn);
   openSheet({
     title: "删除这部视频？",
@@ -1945,9 +1948,15 @@ link.remove();
   const urls = [...(sess.downloadUrls || [])];
   const keepMs = largePlainKeepMs(sess.plainSize);
   if (hasMoreExportBatch()) {
+    const tempId = sess.tempPlainId;
+    const dropStagedPlain = largeExportDelivery(sess.plainSize) === "opfs-blob";
     sess.tempPlainId = null;
     endExportStreamSession("done");
-    setTimeout(() => releaseDownloadUrls(urls), keepMs);
+    setTimeout(() => {
+      releaseDownloadUrls(urls);
+      // 超过 256MB、不到 4GiB 的明文在 OPFS。和点「确定」离开一样，等系统读完再删。不删库里的加密副本。
+      if (dropStagedPlain && tempId) deleteExportPlain(tempId).catch(() => {});
+    }, keepMs);
     await continueLargeExportBatch();
     return;
   }

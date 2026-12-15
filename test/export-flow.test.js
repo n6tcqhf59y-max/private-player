@@ -108,15 +108,17 @@ function plainFileStandIn(size) {
 }
 
 /** 执行 app.js 里真正的 confirmLargeExportShare / removeTransferredLargeExport / performDelete。 */
-async function runAppBlobSave(plainSize) {
+async function runAppBlobSave(plainSize, options = {}) {
   const app = readRoot("js/app.js");
+  const hasMore = options.hasMore === true;
   const item = { id: "vid-save", name: "synthetic.mp4", size: plainSize };
+  const nextItem = { id: "vid-next", name: "next.mp4", size: plainSize };
   const state = {
     unlocked: true,
     dekKey: {},
     handoffDismissed: false,
     plainExport: null,
-    exportBatch: null,
+    exportBatch: hasMore ? { ids: [item.id, nextItem.id], index: 0 } : null,
     exportStream: {
       sid: "sid-save",
       token: "tok-save",
@@ -133,10 +135,13 @@ async function runAppBlobSave(plainSize) {
       downloadUrls: [],
       tempPlainId: "temp-save",
     },
-    catalog: { videos: [item] },
+    catalog: { videos: hasMore ? [item, nextItem] : [item] },
   };
   const created = [];
   const clicks = [];
+  const scheduled = [];
+  const deletedTemps = [];
+  let continued = false;
   const sandbox = {
     state,
     created,
@@ -172,8 +177,11 @@ async function runAppBlobSave(plainSize) {
       revokeObjectURL() {},
     },
     navigator: {},
-    setTimeout,
-    clearTimeout,
+    setTimeout(fn, ms) {
+      scheduled.push({ fn, ms });
+      return scheduled.length;
+    },
+    clearTimeout() {},
     largeExportDelivery,
     shouldShareExportFiles,
     shouldDeleteEncryptedCopyAfterHandoff,
@@ -189,10 +197,13 @@ async function runAppBlobSave(plainSize) {
       state.exportStream = { ...state.exportStream, lastEvent: event?.type || null };
     },
     hasMoreExportBatch() {
-      return false;
+      return hasMore;
     },
-    endExportStreamSession() {},
-    continueLargeExportBatch() {},
+    releaseExportStreamTransport() {},
+    maybeShowAppUpdate() {},
+    continueLargeExportBatch: async () => {
+      continued = true;
+    },
     releaseDownloadUrls() {},
     beginBusy() {},
     endBusy() {},
@@ -203,7 +214,9 @@ async function runAppBlobSave(plainSize) {
     deleteEncryptedThumb: async () => {},
     persistCatalog: async () => {},
     renderLibrary() {},
-    deleteExportPlain: async () => {},
+    deleteExportPlain: async (id) => {
+      deletedTemps.push(id);
+    },
     exportDownloadPath,
     ensureExportDownloadFrame() {
       throw new Error("这一档不应该创建隐藏下载框架");
@@ -215,6 +228,7 @@ async function runAppBlobSave(plainSize) {
   const source = [
     extractTopLevelFunction(app, "performDelete"),
     extractTopLevelFunction(app, "removeTransferredLargeExport"),
+    extractTopLevelFunction(app, "endExportStreamSession"),
     extractTopLevelFunction(app, "confirmLargeExportShare"),
     "resultPromise = confirmLargeExportShare();",
   ].join("\n");
@@ -225,6 +239,9 @@ async function runAppBlobSave(plainSize) {
     clicks,
     created,
     libraryRemoved: Boolean(state.exportStream?.libraryRemoved),
+    scheduled,
+    deletedTemps,
+    continued,
   };
 }
 
@@ -554,7 +571,7 @@ describe("大文件导出流式解密", () => {
     const blobBranch = saveFn.slice(saveFn.indexOf("if (!sess.plainFile)"));
     assert.equal(/createElement\(\s*["']iframe["']\s*\)/.test(blobBranch), false);
     assert.match(sw, /export-download/);
-    assert.match(sw, /gitbb-v40/);
+    assert.match(sw, /gitbb-v41/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     const namedPath = exportDownloadPath("tmp", "tok", "假期.mp4");
     assert.match(namedPath, /export-download\/tmp\//);
@@ -747,7 +764,7 @@ describe("大文件导出流式解密", () => {
 
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v40/);
+    assert.match(sw, /gitbb-v41/);
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
     assert.match(app, /startLargeExportStream/);
@@ -811,7 +828,7 @@ describe("大文件导出流式解密", () => {
 
   it("SW waitUntil 等待流结束，abort 发送 end cancelled", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v40/);
+    assert.match(sw, /gitbb-v41/);
     const exportFn = sw.slice(
       sw.indexOf("async function handleExportDownload"),
       sw.indexOf('self.addEventListener("message"')
@@ -1333,6 +1350,77 @@ describe("大文件导出流式解密", () => {
     assert.deepEqual(midSave.videos, []);
   });
 
+  it("多文件导出继续下一项时，超过 256MB、不到 4GiB 的临时明文按保留时间延后删除", async () => {
+    const plainSize = DECRYPT_BLOB_MAX_BYTES + 1024 * 1024;
+    assert.equal(largeExportDelivery(plainSize), "opfs-blob");
+    const saved = await runAppBlobSave(plainSize, { hasMore: true });
+    assert.equal(saved.continued, true);
+    assert.deepEqual(saved.deletedTemps, []);
+    assert.deepEqual(saved.videos, ["vid-save", "vid-next"]);
+    const keepMs = largePlainKeepMs(plainSize);
+    const timer = saved.scheduled.find((item) => item.ms === keepMs);
+    assert.ok(timer);
+    await timer.fn();
+    assert.deepEqual(saved.deletedTemps, ["temp-save"]);
+    assert.deepEqual(saved.videos, ["vid-save", "vid-next"]);
+
+    const mid = 64 * 1024 * 1024;
+    assert.equal(largeExportDelivery(mid), "memory-blob");
+    const midSave = await runAppBlobSave(mid, { hasMore: true });
+    assert.equal(midSave.continued, true);
+    assert.deepEqual(midSave.videos, ["vid-next"]);
+    const midTimer = midSave.scheduled.find((item) => item.ms === largePlainKeepMs(mid));
+    assert.ok(midTimer);
+    await midTimer.fn();
+    assert.deepEqual(midSave.deletedTemps, []);
+  });
+
+  it("删除确认框不写这一档的「再到资料库点删除」，保存说明仍保留", () => {
+    const app = readRoot("js/app.js");
+    const sandbox = {
+      document: {
+        createElement() {
+          return {
+            textContent: "",
+            className: "",
+            children: [],
+            append(...nodes) {
+              this.children.push(...nodes);
+            },
+          };
+        },
+      },
+      PLAIN_EXPORT_WARNING,
+      exportSavePanelNote,
+      largeExportDelivery,
+      openSheet(opts) {
+        sandbox.sheet = opts;
+      },
+      startPlainExport() {},
+      performDelete() {},
+      sheet: null,
+    };
+    sandbox.globalThis = sandbox;
+    const context = createContext(sandbox);
+    runInContext(extractTopLevelFunction(app, "confirmDelete"), context);
+    const plainSize = DECRYPT_BLOB_MAX_BYTES + 1024 * 1024;
+    sandbox.item = { id: "vid-save", name: "synthetic.mp4", size: plainSize };
+    runInContext("confirmDelete(item);", context);
+    const warn = sandbox.sheet.body.children.find((node) => node.className === "alert alert-danger");
+    assert.equal(warn.textContent, PLAIN_EXPORT_WARNING);
+    assert.equal(warn.textContent.includes("删除图标"), false);
+    assert.match(exportSavePanelNote(sandbox.item), /删除图标/);
+    assert.match(
+      app.slice(app.indexOf("function showReadyToSaveSheet"), app.indexOf("function triggerPlainDownload")),
+      /exportSavePanelNote\(noteItems\)/
+    );
+
+    sandbox.item = { id: "vid-mid", name: "mid.mp4", size: 64 * 1024 * 1024 };
+    runInContext("confirmDelete(item);", context);
+    const midWarn = sandbox.sheet.body.children.find((node) => node.className === "alert alert-danger");
+    assert.equal(midWarn.textContent, `${PLAIN_EXPORT_WARNING}${EXPORT_LARGE_KEEP_NOTE}`);
+  });
+
   it("按原始大小选择交给系统的方式，32MB 分享和 32MB 到 256MB 保存仍走原来的档", () => {
     assert.equal(largeExportDelivery(0), "memory-blob");
     assert.equal(largeExportDelivery(EXPORT_SHARE_MAX_BYTES), "memory-blob");
@@ -1598,7 +1686,7 @@ describe("大文件导出流式解密", () => {
     assert.match(swExport, /"partial"/);
     assert.match(swExport, /activeExportStreams\.get\(sid\) === record/);
     assert.match(swExport, /requestId/);
-    assert.match(sw, /gitbb-v40/);
+    assert.match(sw, /gitbb-v41/);
   });
 
 
@@ -1839,7 +1927,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v40/);
+    assert.match(sw, /gitbb-v41/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);
