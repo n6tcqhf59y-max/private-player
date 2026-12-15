@@ -1933,9 +1933,13 @@ link.remove();
   sess.downloadStarted = true;
   state.handoffDismissed = false;
   bumpActivity();
-  // 下载链接已经点下去，系统分享或「文件」下载已经接手。只删当前这一条。
-  // 明文暂存还要留着，等系统拷完；点保存之前的取消不会走到这里。
-  if (!sess.libraryRemoved && !sess.libraryRemoveStarted) {
+  // 32MB 到 256MB：点击后仍删除。明文暂存留着等系统拷完；点保存之前的取消不会走到这里。
+  // 超过 256MB、不到 4GiB：blob 下载没有「系统已收完整份」的回调。点击不算交出，加密副本留在库里。
+  if (
+    largeExportDelivery(sess.plainSize) !== "opfs-blob" &&
+    !sess.libraryRemoved &&
+    !sess.libraryRemoveStarted
+  ) {
     await removeTransferredLargeExport(sess, { keepPlain: true, userSave: true });
   }
   const urls = [...(sess.downloadUrls || [])];

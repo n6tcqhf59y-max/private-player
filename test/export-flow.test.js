@@ -4,6 +4,7 @@ import { open, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { createContext, runInContext } from "node:vm";
 
 import { buildBackupBlob, openBackupWithPassword, parseBackupBytes } from "../js/backup.js";
 import {
@@ -94,6 +95,137 @@ function extractTopLevelFunction(src, name) {
   const end = text.indexOf("\n}\n", m.index);
   if (end < 0) throw new Error(`函数 ${name} 没有结束`);
   return text.slice(m.index, end + 3);
+}
+
+function plainFileStandIn(size) {
+  return {
+    size,
+    name: "synthetic.mp4",
+    slice(_start, _end, type) {
+      return new Blob([], { type: type || "application/octet-stream" });
+    },
+  };
+}
+
+/** 执行 app.js 里真正的 confirmLargeExportShare / removeTransferredLargeExport / performDelete。 */
+async function runAppBlobSave(plainSize) {
+  const app = readRoot("js/app.js");
+  const item = { id: "vid-save", name: "synthetic.mp4", size: plainSize };
+  const state = {
+    unlocked: true,
+    dekKey: {},
+    handoffDismissed: false,
+    plainExport: null,
+    exportBatch: null,
+    exportStream: {
+      sid: "sid-save",
+      token: "tok-save",
+      state: "ready",
+      streamDownload: false,
+      plainFile: plainFileStandIn(plainSize),
+      plainSize,
+      fileName: "synthetic.mp4",
+      item,
+      videoId: item.id,
+      libraryRemoved: false,
+      libraryRemoveStarted: false,
+      saveConfirmed: false,
+      downloadUrls: [],
+      tempPlainId: "temp-save",
+    },
+    catalog: { videos: [item] },
+  };
+  const created = [];
+  const clicks = [];
+  const sandbox = {
+    state,
+    created,
+    clicks,
+    document: {
+      createElement(tag) {
+        created.push(tag);
+        const el = {
+          href: "",
+          download: "",
+          rel: "",
+          className: "",
+          target: "",
+          name: "",
+          title: "",
+          style: {},
+          isConnected: true,
+          setAttribute() {},
+          append() {},
+          click() {
+            if (tag === "a") clicks.push({ href: el.href, download: el.download, target: el.target });
+          },
+          remove() {},
+        };
+        return el;
+      },
+      body: { append() {} },
+    },
+    URL: {
+      createObjectURL() {
+        return "blob:synthetic-save";
+      },
+      revokeObjectURL() {},
+    },
+    navigator: {},
+    setTimeout,
+    clearTimeout,
+    largeExportDelivery,
+    shouldShareExportFiles,
+    shouldDeleteEncryptedCopyAfterHandoff,
+    exportLargeDownloadMime,
+    exportFailText() {
+      return "";
+    },
+    largePlainKeepMs,
+    toast() {},
+    bumpActivity() {},
+    renderExportStreamSheet() {},
+    applyExportStreamEvent(event) {
+      state.exportStream = { ...state.exportStream, lastEvent: event?.type || null };
+    },
+    hasMoreExportBatch() {
+      return false;
+    },
+    endExportStreamSession() {},
+    continueLargeExportBatch() {},
+    releaseDownloadUrls() {},
+    beginBusy() {},
+    endBusy() {},
+    deletionAllowed() {
+      return false;
+    },
+    deleteEncryptedVideo: async () => {},
+    deleteEncryptedThumb: async () => {},
+    persistCatalog: async () => {},
+    renderLibrary() {},
+    deleteExportPlain: async () => {},
+    exportDownloadPath,
+    ensureExportDownloadFrame() {
+      throw new Error("这一档不应该创建隐藏下载框架");
+    },
+    EXPORT_START_TIMEOUT_MS,
+  };
+  sandbox.globalThis = sandbox;
+  const context = createContext(sandbox);
+  const source = [
+    extractTopLevelFunction(app, "performDelete"),
+    extractTopLevelFunction(app, "removeTransferredLargeExport"),
+    extractTopLevelFunction(app, "confirmLargeExportShare"),
+    "resultPromise = confirmLargeExportShare();",
+  ].join("\n");
+  runInContext(source, context);
+  await sandbox.resultPromise;
+  return {
+    videos: state.catalog.videos.map((video) => video.id),
+    clicks,
+    created,
+    libraryRemoved: Boolean(state.exportStream?.libraryRemoved),
+  };
 }
 
 function randomBytes(size) {
@@ -422,7 +554,7 @@ describe("大文件导出流式解密", () => {
     const blobBranch = saveFn.slice(saveFn.indexOf("if (!sess.plainFile)"));
     assert.equal(/createElement\(\s*["']iframe["']\s*\)/.test(blobBranch), false);
     assert.match(sw, /export-download/);
-    assert.match(sw, /gitbb-v39/);
+    assert.match(sw, /gitbb-v40/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     const namedPath = exportDownloadPath("tmp", "tok", "假期.mp4");
     assert.match(namedPath, /export-download\/tmp\//);
@@ -615,7 +747,7 @@ describe("大文件导出流式解密", () => {
 
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v39/);
+    assert.match(sw, /gitbb-v40/);
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
     assert.match(app, /startLargeExportStream/);
@@ -679,7 +811,7 @@ describe("大文件导出流式解密", () => {
 
   it("SW waitUntil 等待流结束，abort 发送 end cancelled", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v39/);
+    assert.match(sw, /gitbb-v40/);
     const exportFn = sw.slice(
       sw.indexOf("async function handleExportDownload"),
       sw.indexOf('self.addEventListener("message"')
@@ -1168,6 +1300,39 @@ describe("大文件导出流式解密", () => {
     assert.match(frameBranch, /gitbb-export-frame|frame\.name/);
   });
 
+  it("超过 256MB、不到 4GiB 点保存后仍走应用里的保存函数，加密副本还在", async () => {
+    const plainSize = DECRYPT_BLOB_MAX_BYTES + 1024 * 1024;
+    assert.equal(largeExportDelivery(plainSize), "opfs-blob");
+    const saved = await runAppBlobSave(plainSize);
+    assert.deepEqual(saved.clicks, [
+      { href: "blob:synthetic-save", download: "synthetic.mp4", target: "" },
+    ]);
+    assert.deepEqual(saved.created, ["a"]);
+    assert.equal(saved.libraryRemoved, false);
+    assert.deepEqual(saved.videos, ["vid-save"]);
+    const afterClick = exportStreamStatusLines({
+      state: "ready",
+      plainSize,
+      sentBytes: plainSize,
+      downloadStarted: true,
+      streamDownload: false,
+    });
+    assert.ok(afterClick.lines.some((line) => line.includes("仍留在 gitbb")));
+    assert.ok(afterClick.lines.some((line) => line.includes("删除图标")));
+    const note = exportSavePanelNote({ name: "synthetic.mp4", size: plainSize });
+    assert.match(note, /留在 gitbb/);
+    assert.match(note, /删除图标/);
+
+    const mid = 64 * 1024 * 1024;
+    assert.equal(largeExportDelivery(mid), "memory-blob");
+    assert.equal(exportSavePanelNote({ name: "mid.mp4", size: mid }), EXPORT_LARGE_KEEP_NOTE);
+    const midSave = await runAppBlobSave(mid);
+    assert.equal(midSave.clicks.length, 1);
+    assert.equal(midSave.clicks[0].target, "");
+    assert.equal(midSave.libraryRemoved, true);
+    assert.deepEqual(midSave.videos, []);
+  });
+
   it("按原始大小选择交给系统的方式，32MB 分享和 32MB 到 256MB 保存仍走原来的档", () => {
     assert.equal(largeExportDelivery(0), "memory-blob");
     assert.equal(largeExportDelivery(EXPORT_SHARE_MAX_BYTES), "memory-blob");
@@ -1356,15 +1521,7 @@ describe("大文件导出流式解密", () => {
         assert.equal(library.present, true);
       }
       assert.equal(offset, plainSize);
-      assert.equal(
-        opfsHandoffDeletes({
-          stagedBytes: offset,
-          plainSize,
-          userSave: true,
-          outcome: "download-triggered",
-        }),
-        true
-      );
+      // 字节对上只说明暂存写全了。点击 blob 链接不算系统已经收完，删库由应用保存函数另行断言。
     } finally {
       await fh.close();
       await unlink(filePath).catch(() => {});
@@ -1441,7 +1598,7 @@ describe("大文件导出流式解密", () => {
     assert.match(swExport, /"partial"/);
     assert.match(swExport, /activeExportStreams\.get\(sid\) === record/);
     assert.match(swExport, /requestId/);
-    assert.match(sw, /gitbb-v39/);
+    assert.match(sw, /gitbb-v40/);
   });
 
 
@@ -1682,7 +1839,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v39/);
+    assert.match(sw, /gitbb-v40/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);
