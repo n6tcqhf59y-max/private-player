@@ -10,6 +10,8 @@
  * 本模块不访问网络，也不读取任何真实视频。
  */
 
+import { DECRYPT_BLOB_MAX_BYTES } from "./crypto.js";
+
 export const PLAIN_EXPORT_WARNING =
   "导出的是未加密原视频，不再受播放器密码或面容保护。";
 
@@ -64,6 +66,19 @@ export const EXPORT_FULL_PLAIN_MAX_BYTES = 2 ** 32 - 1;
 
 export function exportSkipsFullPlaintext(size) {
   return (Number(size) || 0) > EXPORT_FULL_PLAIN_MAX_BYTES;
+}
+
+/**
+ * 大文件交给系统的方式。按明文原始大小判断，不用资料库里的 size。
+ * memory-blob：不超过 256MB。整段解密后用顶层 a[download] 的 blob 链接，不带 target。
+ * opfs-blob：超过 256MB、不超过 4GiB-1。明文按块写入 OPFS 暂存，再用同样的 blob 链接，不用隐藏下载页。
+ * service-worker：超过 4GiB-1。仍走服务线程和隐藏框架，避免主屏幕里打开应用内地址换掉当前页。
+ */
+export function largeExportDelivery(size) {
+  const n = Number(size) || 0;
+  if (exportSkipsFullPlaintext(n)) return "service-worker";
+  if (n > DECRYPT_BLOB_MAX_BYTES) return "opfs-blob";
+  return "memory-blob";
 }
 
 /**
@@ -158,6 +173,12 @@ export function largeSavePreparingLines(size) {
 export const EXPORT_LARGE_SAVE_TO_FILES_HINT =
   "解密完成后点「保存到文件」。系统会下载，或打开分享让你选「存储到文件」。文件一旦交给系统，加密副本会立刻从 gitbb 移除，即使你关掉面板也一样。点保存之前取消则不会移除。";
 
+/** 超过 256MB、不到 4GiB：点击 blob 链接无法确认系统已收完整份，加密副本留在库里。 */
+export const EXPORT_OPFS_BLOB_KEEP_NOTE =
+  "这个大小的文件点「保存到文件」后，网页无法确认系统是否收完整份，加密副本会留在 gitbb。" +
+  "请到「文件」里确认已经保存成功，再回到资料库，点该视频右上角的删除图标，然后点「删除」。" +
+  "点保存之前停止、解密失败或保存没能开始，也不会移除。";
+
 /** 点「保存到系统」之前的说明：大文件先本机解密，再交给系统；交给系统后立刻删库。 */
 export const EXPORT_LARGE_KEEP_NOTE =
   "文件较大，点保存后将先在本机解密，再点「保存到文件」交给系统「存储到文件」。" +
@@ -177,11 +198,19 @@ export function exportLargeDownloadMime() {
  */
 export function exportSavePanelNote(items) {
   const list = Array.isArray(items) ? items : items ? [items] : [];
-  const hasLarge = list.some((item) => (Number(item?.size) || 0) > EXPORT_SHARE_MAX_BYTES);
+  const hasOpfs = list.some((item) => largeExportDelivery(Number(item?.size) || 0) === "opfs-blob");
+  const hasOtherLarge = list.some((item) => {
+    const n = Number(item?.size) || 0;
+    return n > EXPORT_SHARE_MAX_BYTES && largeExportDelivery(n) !== "opfs-blob";
+  });
   const hasSmall = list.some((item) => (Number(item?.size) || 0) <= EXPORT_SHARE_MAX_BYTES);
-  if (hasLarge && hasSmall) return `${EXPORT_LARGE_KEEP_NOTE}${EXPORT_REMOVE_NOTE}`;
-  if (hasLarge) return EXPORT_LARGE_KEEP_NOTE;
-  return EXPORT_REMOVE_NOTE;
+  if (!hasOpfs && hasOtherLarge && hasSmall) return `${EXPORT_LARGE_KEEP_NOTE}${EXPORT_REMOVE_NOTE}`;
+  if (!hasOpfs && hasOtherLarge) return EXPORT_LARGE_KEEP_NOTE;
+  if (!hasOpfs) return EXPORT_REMOVE_NOTE;
+  let text = EXPORT_OPFS_BLOB_KEEP_NOTE;
+  if (hasOtherLarge) text += EXPORT_LARGE_KEEP_NOTE;
+  if (hasSmall) text += EXPORT_REMOVE_NOTE;
+  return text;
 }
 
 /**
@@ -736,7 +765,9 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
     lines.push("若系统还没开始读，加密副本仍留在库里。请留在本应用直到下载结束。");
   } else if (state === "starting") {
     lines.push("正在本机解密。完成后请点「保存到文件」，系统会下载到「文件」。");
-    lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
+    lines.push(
+      largeExportDelivery(total) === "opfs-blob" ? EXPORT_OPFS_BLOB_KEEP_NOTE : EXPORT_LARGE_SAVE_TO_FILES_HINT
+    );
     if (!wakeLockOk) {
       lines.push("请保持屏幕常亮。若常自动锁屏，可临时把系统自动锁定设为永不。");
     } else {
@@ -754,7 +785,9 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
       lines.push("系统读到哪里就解密到哪里。请在系统里选「存储到文件」。");
     } else {
       lines.push("解密完成后请点「保存到文件」。");
-      lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
+      lines.push(
+        largeExportDelivery(total) === "opfs-blob" ? EXPORT_OPFS_BLOB_KEEP_NOTE : EXPORT_LARGE_SAVE_TO_FILES_HINT
+      );
     }
     if (!wakeLockOk) {
       lines.push("若常自动锁屏，可临时把系统自动锁定设为永不。");
@@ -774,11 +807,18 @@ export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
     } else if (session?.libraryRemoveFailed) {
       lines.push("没能从 gitbb 移除这条加密视频，它仍在库里。");
     } else if (session?.downloadStarted) {
-      lines.push("已开始保存。正在从 gitbb 移除…");
-      lines.push("若系统打开的是预览，请在分享里选「存储到文件」。");
+      if (largeExportDelivery(total) === "opfs-blob") {
+        lines.push("已开始保存。网页无法确认系统是否收完整份，这条加密视频仍留在 gitbb。");
+        lines.push("请到「文件」里确认保存成功。确认后回到资料库，点该视频右上角的删除图标，再点「删除」。");
+      } else {
+        lines.push("已开始保存。正在从 gitbb 移除…");
+        lines.push("若系统打开的是预览，请在分享里选「存储到文件」。");
+      }
     } else {
       lines.push("请点「保存到文件」。原视频交给系统下载，不会整段放进内存。");
-      lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
+      lines.push(
+        largeExportDelivery(total) === "opfs-blob" ? EXPORT_OPFS_BLOB_KEEP_NOTE : EXPORT_LARGE_SAVE_TO_FILES_HINT
+      );
     }
   } else if (state === "transferred") {
     lines.push(`解密与系统保存已完成（${formatBytesSafe(total)}）。`);

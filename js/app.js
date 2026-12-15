@@ -10,12 +10,12 @@ import {
   encryptBlobChunked,
   decryptPvidBlob,
   decryptPvidRange,
+  decryptPvidToWritable,
   parsePvidHeader,
   PVID_HEADER_SIZE,
   CHUNK_SIZE,
   CryptoError,
   DEK_BYTES,
-  DECRYPT_BLOB_MAX_BYTES,
 } from "./crypto.js";
 import {
   APP_UPDATE_SEEN_KEY,
@@ -44,6 +44,7 @@ import {
   deleteEncryptedVideo,
   deleteEncryptedThumb,
   readExportPlain,
+  writeExportPlain,
   deleteExportPlain,
   collectTempPlaintext,
   releaseTempPlaintext,
@@ -142,6 +143,8 @@ import {
   exportSavePanelNote,
   exportDownloadPath,
   exportLargeDownloadMime,
+  largeExportDelivery,
+  EXPORT_PROGRESS_INTERVAL_MS,
   byteWindow,
   EXPORT_LARGE_SAVE_TO_FILES_HINT,
   EXPORT_DONE_LABEL,
@@ -1391,7 +1394,10 @@ function confirmDelete(item) {
   lead.textContent = `将从本机删除「${name}」。删除后无法恢复，除非你有备份。`;
   const warn = document.createElement("p");
   warn.className = "alert alert-danger";
-  warn.textContent = `${PLAIN_EXPORT_WARNING}${exportSavePanelNote(item)}`;
+  // 这一档的保存说明写着「再到资料库点删除」，放进删除确认框会自相矛盾。保存面板仍用原文。
+  const panelNote =
+    largeExportDelivery(Number(item?.size) || 0) === "opfs-blob" ? "" : exportSavePanelNote(item);
+  warn.textContent = `${PLAIN_EXPORT_WARNING}${panelNote}`;
   wrap.append(lead, warn);
   openSheet({
     title: "删除这部视频？",
@@ -1930,17 +1936,27 @@ link.remove();
   sess.downloadStarted = true;
   state.handoffDismissed = false;
   bumpActivity();
-  // 下载链接已经点下去，系统分享或「文件」下载已经接手。只删当前这一条。
-  // 明文暂存还要留着，等系统拷完；点保存之前的取消不会走到这里。
-  if (!sess.libraryRemoved && !sess.libraryRemoveStarted) {
+  // 32MB 到 256MB：点击后仍删除。明文暂存留着等系统拷完；点保存之前的取消不会走到这里。
+  // 超过 256MB、不到 4GiB：blob 下载没有「系统已收完整份」的回调。点击不算交出，加密副本留在库里。
+  if (
+    largeExportDelivery(sess.plainSize) !== "opfs-blob" &&
+    !sess.libraryRemoved &&
+    !sess.libraryRemoveStarted
+  ) {
     await removeTransferredLargeExport(sess, { keepPlain: true, userSave: true });
   }
   const urls = [...(sess.downloadUrls || [])];
   const keepMs = largePlainKeepMs(sess.plainSize);
   if (hasMoreExportBatch()) {
+    const tempId = sess.tempPlainId;
+    const dropStagedPlain = largeExportDelivery(sess.plainSize) === "opfs-blob";
     sess.tempPlainId = null;
     endExportStreamSession("done");
-    setTimeout(() => releaseDownloadUrls(urls), keepMs);
+    setTimeout(() => {
+      releaseDownloadUrls(urls);
+      // 超过 256MB、不到 4GiB 的明文在 OPFS。和点「确定」离开一样，等系统读完再删。不删库里的加密副本。
+      if (dropStagedPlain && tempId) deleteExportPlain(tempId).catch(() => {});
+    }, keepMs);
     await continueLargeExportBatch();
     return;
   }
@@ -2656,9 +2672,12 @@ async function startLargeExportStream(item) {
     }, EXPORT_SESSION_HARD_CAP_MS),
   };
 
-  // 不超过内存上限的大文件整段解密后用本机链接保存。判断用文件头里的原始大小，不用资料库里的 size。
-  // 再大的走服务线程。iPhone 会先发短 Range，只回那一段，整份到齐才算传完。
-  if (header.originalSize <= DECRYPT_BLOB_MAX_BYTES) {
+  // 按文件头里的原始大小分档，不用资料库里的 size。
+  // 不超过 256MB：整段解密后用本机链接保存。
+  // 超过 256MB、不到 4GiB：明文按块写入 OPFS，再用和上面相同的顶层 blob 链接，不用隐藏下载页。
+  // 超过 4GiB：服务线程。iPhone 会先发短 Range，只回那一段，整份到齐才算传完。
+  const delivery = largeExportDelivery(header.originalSize);
+  if (delivery === "memory-blob") {
     beginBusy();
     try {
       showProgress("正在本机解密", fileName, 0);
@@ -2693,23 +2712,106 @@ async function startLargeExportStream(item) {
     }
     return;
   }
-  // 大文件不再先写一份明文到 OPFS。那份会按原视频大小把本站数据撑上去，解密过程中一直涨。
-  if (!navigator.serviceWorker?.controller) {
-    applyExportStreamEvent({ type: "fail", failReason: "no-controller", at: Date.now() });
-    if (state.exportStream && state.exportStream.sid === sid) {
+  if (delivery === "opfs-blob") {
+    // 整份明文只落在导出暂存里。点保存之前、解密失败、或字节没写全，都不删库里的加密副本。
+    const dropStagedPlain = () => {
+      if (state.exportStream?.sid === sid) state.exportStream.tempPlainId = null;
+      deleteExportPlain(tempId).catch(() => {});
+    };
+    let lastPaint = 0;
+    try {
+      await writeExportPlain(
+        tempId,
+        async (writable) => {
+          await decryptPvidToWritable(state.dekKey, enc, writable, {
+            signal: abortController?.signal,
+            onProgress: (done, total) => {
+              if (!state.exportStream || state.exportStream.sid !== sid) return;
+              const at = Date.now();
+              if (!state.exportRateMeter) state.exportRateMeter = createRateMeter();
+              const meter = state.exportRateMeter.update(done, at);
+              const etaSec = state.exportRateMeter.etaSec(Math.max(0, (total || header.originalSize) - done));
+              applyExportStreamEvent({
+                type: "progress",
+                sent: done,
+                at,
+                rateBps: meter.rateBps,
+                etaSec,
+              });
+              armIdleTimer();
+              if (done < (total || header.originalSize) && at - lastPaint < EXPORT_PROGRESS_INTERVAL_MS) return;
+              lastPaint = at;
+              if (state.exportStream?.sid === sid && !state.exportStream.sheetHidden) renderExportStreamSheet();
+            },
+          });
+        },
+        { fileName, mime: exportLargeDownloadMime(), expectedBytes: header.originalSize }
+      );
+      if (!state.exportStream || state.exportStream.sid !== sid || abortController?.signal?.aborted) {
+        dropStagedPlain();
+        return;
+      }
+      // getFile() 是磁盘文件。不要 new File 再包一层，否则整份明文会进内存。
+      const plainFile = await readExportPlain(tempId, { fileName });
+      if (!state.exportStream || state.exportStream.sid !== sid) {
+        dropStagedPlain();
+        return;
+      }
+      if (!plainFile || plainFile.size !== header.originalSize) {
+        dropStagedPlain();
+        applyExportStreamEvent({ type: "fail", failReason: "no-opfs", at: Date.now() });
+        state.exportStream.sheetHidden = false;
+        releaseExportStreamTransport();
+        renderExportStreamSheet();
+        return;
+      }
+      state.exportStream.plainFile = plainFile;
+      state.exportStream.streamDownload = false;
+      state.exportStream.downloadStarted = false;
+      state.exportStream.downloadUrls = [];
+      applyExportStreamEvent({ type: "ready", sent: header.originalSize, at: Date.now() });
+      if (state.exportStream && state.exportStream.sid === sid) {
+        state.exportStream.sheetHidden = false;
+        renderExportStreamSheet();
+      }
+    } catch (err) {
+      if (!state.exportStream || state.exportStream.sid !== sid) {
+        dropStagedPlain();
+        return;
+      }
+      dropStagedPlain();
+      if (err?.name === "AbortError" || err?.code === "ABORTED" || abortController?.signal?.aborted) return;
+      const code =
+        err?.code === "QUOTA"
+          ? "disk-full"
+          : err?.code === "NO_OPFS" || err?.code === "TOO_LARGE_FOR_MEMORY"
+            ? "no-opfs"
+            : "decrypt-fail";
+      applyExportStreamEvent({ type: "fail", failReason: code, at: Date.now() });
       state.exportStream.sheetHidden = false;
       releaseExportStreamTransport();
       renderExportStreamSheet();
     }
     return;
   }
-  state.exportStream.streamDownload = true;
-  state.exportStream.mime = exportLargeDownloadMime();
-  applyExportStreamEvent({ type: "ready", sent: 0, at: Date.now() });
-  if (!state.exportStream || state.exportStream.sid !== sid) return;
-  state.exportStream.sheetHidden = false;
-  state.exportStream.downloadStarted = false;
-  renderExportStreamSheet();
+  if (delivery === "service-worker") {
+    if (!navigator.serviceWorker?.controller) {
+      applyExportStreamEvent({ type: "fail", failReason: "no-controller", at: Date.now() });
+      if (state.exportStream && state.exportStream.sid === sid) {
+        state.exportStream.sheetHidden = false;
+        releaseExportStreamTransport();
+        renderExportStreamSheet();
+      }
+      return;
+    }
+    state.exportStream.streamDownload = true;
+    state.exportStream.mime = exportLargeDownloadMime();
+    applyExportStreamEvent({ type: "ready", sent: 0, at: Date.now() });
+    if (!state.exportStream || state.exportStream.sid !== sid) return;
+    state.exportStream.sheetHidden = false;
+    state.exportStream.downloadStarted = false;
+    renderExportStreamSheet();
+  }
 }
 
 

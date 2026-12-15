@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { openAsBlob, readFileSync, readdirSync } from "node:fs";
+import { open, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
+import { createContext, runInContext } from "node:vm";
 
 import { buildBackupBlob, openBackupWithPassword, parseBackupBytes } from "../js/backup.js";
 import {
@@ -61,6 +65,7 @@ import {
   exportDownloadCoversFile,
   takeExportRequest,
   exportSkipsFullPlaintext,
+  largeExportDelivery,
   exportNavigationStoresPlaintext,
   EXPORT_FULL_PLAIN_MAX_BYTES,
   byteWindow,
@@ -90,6 +95,154 @@ function extractTopLevelFunction(src, name) {
   const end = text.indexOf("\n}\n", m.index);
   if (end < 0) throw new Error(`函数 ${name} 没有结束`);
   return text.slice(m.index, end + 3);
+}
+
+function plainFileStandIn(size) {
+  return {
+    size,
+    name: "synthetic.mp4",
+    slice(_start, _end, type) {
+      return new Blob([], { type: type || "application/octet-stream" });
+    },
+  };
+}
+
+/** 执行 app.js 里真正的 confirmLargeExportShare / removeTransferredLargeExport / performDelete。 */
+async function runAppBlobSave(plainSize, options = {}) {
+  const app = readRoot("js/app.js");
+  const hasMore = options.hasMore === true;
+  const item = { id: "vid-save", name: "synthetic.mp4", size: plainSize };
+  const nextItem = { id: "vid-next", name: "next.mp4", size: plainSize };
+  const state = {
+    unlocked: true,
+    dekKey: {},
+    handoffDismissed: false,
+    plainExport: null,
+    exportBatch: hasMore ? { ids: [item.id, nextItem.id], index: 0 } : null,
+    exportStream: {
+      sid: "sid-save",
+      token: "tok-save",
+      state: "ready",
+      streamDownload: false,
+      plainFile: plainFileStandIn(plainSize),
+      plainSize,
+      fileName: "synthetic.mp4",
+      item,
+      videoId: item.id,
+      libraryRemoved: false,
+      libraryRemoveStarted: false,
+      saveConfirmed: false,
+      downloadUrls: [],
+      tempPlainId: "temp-save",
+    },
+    catalog: { videos: hasMore ? [item, nextItem] : [item] },
+  };
+  const created = [];
+  const clicks = [];
+  const scheduled = [];
+  const deletedTemps = [];
+  let continued = false;
+  const sandbox = {
+    state,
+    created,
+    clicks,
+    document: {
+      createElement(tag) {
+        created.push(tag);
+        const el = {
+          href: "",
+          download: "",
+          rel: "",
+          className: "",
+          target: "",
+          name: "",
+          title: "",
+          style: {},
+          isConnected: true,
+          setAttribute() {},
+          append() {},
+          click() {
+            if (tag === "a") clicks.push({ href: el.href, download: el.download, target: el.target });
+          },
+          remove() {},
+        };
+        return el;
+      },
+      body: { append() {} },
+    },
+    URL: {
+      createObjectURL() {
+        return "blob:synthetic-save";
+      },
+      revokeObjectURL() {},
+    },
+    navigator: {},
+    setTimeout(fn, ms) {
+      scheduled.push({ fn, ms });
+      return scheduled.length;
+    },
+    clearTimeout() {},
+    largeExportDelivery,
+    shouldShareExportFiles,
+    shouldDeleteEncryptedCopyAfterHandoff,
+    exportLargeDownloadMime,
+    exportFailText() {
+      return "";
+    },
+    largePlainKeepMs,
+    toast() {},
+    bumpActivity() {},
+    renderExportStreamSheet() {},
+    applyExportStreamEvent(event) {
+      state.exportStream = { ...state.exportStream, lastEvent: event?.type || null };
+    },
+    hasMoreExportBatch() {
+      return hasMore;
+    },
+    releaseExportStreamTransport() {},
+    maybeShowAppUpdate() {},
+    continueLargeExportBatch: async () => {
+      continued = true;
+    },
+    releaseDownloadUrls() {},
+    beginBusy() {},
+    endBusy() {},
+    deletionAllowed() {
+      return false;
+    },
+    deleteEncryptedVideo: async () => {},
+    deleteEncryptedThumb: async () => {},
+    persistCatalog: async () => {},
+    renderLibrary() {},
+    deleteExportPlain: async (id) => {
+      deletedTemps.push(id);
+    },
+    exportDownloadPath,
+    ensureExportDownloadFrame() {
+      throw new Error("这一档不应该创建隐藏下载框架");
+    },
+    EXPORT_START_TIMEOUT_MS,
+  };
+  sandbox.globalThis = sandbox;
+  const context = createContext(sandbox);
+  const source = [
+    extractTopLevelFunction(app, "performDelete"),
+    extractTopLevelFunction(app, "removeTransferredLargeExport"),
+    extractTopLevelFunction(app, "endExportStreamSession"),
+    extractTopLevelFunction(app, "confirmLargeExportShare"),
+    "resultPromise = confirmLargeExportShare();",
+  ].join("\n");
+  runInContext(source, context);
+  await sandbox.resultPromise;
+  return {
+    videos: state.catalog.videos.map((video) => video.id),
+    clicks,
+    created,
+    libraryRemoved: Boolean(state.exportStream?.libraryRemoved),
+    scheduled,
+    deletedTemps,
+    continued,
+  };
 }
 
 function randomBytes(size) {
@@ -397,9 +550,11 @@ describe("大文件导出流式解密", () => {
     assert.match(handoffFn, /startLargeExportStream/);
     assert.equal(/createObjectURL/.test(handoffFn), false);
     assert.equal(/createObjectURL/.test(streamFn), false);
+    assert.match(streamFn, /largeExportDelivery\(header\.originalSize\)/);
     assert.match(streamFn, /decryptPvidBlob/);
-    assert.match(streamFn, /DECRYPT_BLOB_MAX_BYTES/);
-    assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(streamFn), false);
+    assert.match(streamFn, /writeExportPlain/);
+    assert.match(streamFn, /decryptPvidToWritable/);
+    assert.match(streamFn, /streamDownload\s*=\s*false/);
     assert.match(streamFn, /streamDownload\s*=\s*true/);
     assert.match(streamFn, /type:\s*"ready"/);
     assert.equal(/navigator\.share/.test(streamFn), false);
@@ -416,7 +571,7 @@ describe("大文件导出流式解密", () => {
     const blobBranch = saveFn.slice(saveFn.indexOf("if (!sess.plainFile)"));
     assert.equal(/createElement\(\s*["']iframe["']\s*\)/.test(blobBranch), false);
     assert.match(sw, /export-download/);
-    assert.match(sw, /gitbb-v38/);
+    assert.match(sw, /gitbb-v41/);
     assert.equal(exportDownloadPath("tmp", "tok").includes("export-download/"), true);
     const namedPath = exportDownloadPath("tmp", "tok", "假期.mp4");
     assert.match(namedPath, /export-download\/tmp\//);
@@ -609,7 +764,7 @@ describe("大文件导出流式解密", () => {
 
     const app = readRoot("js/app.js");
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v38/);
+    assert.match(sw, /gitbb-v41/);
     assert.match(sw, /gitbb-export-open/);
     assert.match(sw, /gitbb-export-range/);
     assert.match(app, /startLargeExportStream/);
@@ -618,14 +773,14 @@ describe("大文件导出流式解密", () => {
     assert.match(app, /function confirmLargeExportShare/);
     assert.equal(/function finishLargeDownloadKeepCopy/.test(app), false);
     assert.match(app, /MSG_EXPORT_OPEN|gitbb-export-open/);
-    // 256MB 以内整段解密后本机保存；再大的才走服务线程。禁止写 OPFS 明文。
+    // 256MB 以内整段解密后本机保存；再大、不到 4GiB 先写 OPFS 再用 blob 链接；超过 4GiB 才走服务线程。
     const startLarge = app.slice(
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function handoffPlainExport")
     );
+    assert.match(startLarge, /largeExportDelivery\(header\.originalSize\)/);
     assert.match(startLarge, /decryptPvidBlob/);
-    assert.match(startLarge, /DECRYPT_BLOB_MAX_BYTES/);
-    assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(startLarge), false);
+    assert.match(startLarge, /writeExportPlain/);
     assert.match(startLarge, /streamDownload\s*=\s*true/);
     assert.equal(/createObjectURL/.test(startLarge), false);
     assert.equal(EXPORT_WINDOW_BYTES, 4 * 1024 * 1024);
@@ -673,7 +828,7 @@ describe("大文件导出流式解密", () => {
 
   it("SW waitUntil 等待流结束，abort 发送 end cancelled", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v38/);
+    assert.match(sw, /gitbb-v41/);
     const exportFn = sw.slice(
       sw.indexOf("async function handleExportDownload"),
       sw.indexOf('self.addEventListener("message"')
@@ -865,7 +1020,10 @@ describe("大文件导出流式解密", () => {
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function filesForHandoff")
     );
-    assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(startFn), false);
+    assert.match(startFn, /writeExportPlain/);
+    assert.match(startFn, /decryptPvidToWritable/);
+    assert.match(startFn, /readExportPlain/);
+    assert.match(startFn, /streamDownload\s*=\s*false/);
     assert.match(startFn, /streamDownload\s*=\s*true/);
     assert.match(startFn, /type:\s*"ready"/);
     assert.equal(/navigator\.share/.test(startFn), false);
@@ -946,8 +1104,11 @@ describe("大文件导出流式解密", () => {
       app.indexOf("async function filesForHandoff")
     );
     assert.match(startFn, /nameMime/);
-    assert.equal(/readExportPlain|writeExportPlain/.test(startFn), false);
-    assert.match(startFn, /streamDownload\s*=\s*true/);
+    assert.match(startFn, /writeExportPlain/);
+    assert.match(startFn, /readExportPlain/);
+    const swOnly = startFn.slice(startFn.indexOf('delivery === "service-worker"'));
+    assert.match(swOnly, /streamDownload\s*=\s*true/);
+    assert.doesNotMatch(swOnly, /writeExportPlain/);
     assert.equal(/navigator\.share/.test(startFn), false);
 
     const starting = exportStreamStatusLines({ state: "starting", plainSize: 10, sentBytes: 0 }, { wakeLockOk: true });
@@ -978,8 +1139,10 @@ describe("大文件导出流式解密", () => {
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function filesForHandoff")
     );
-    assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(startFn), false);
-    assert.match(startFn, /streamDownload\s*=\s*true/);
+    const swOnly = startFn.slice(startFn.indexOf('delivery === "service-worker"'));
+    assert.doesNotMatch(swOnly, /writeExportPlain|decryptPvidToWritable|readExportPlain/);
+    assert.match(swOnly, /streamDownload\s*=\s*true/);
+    assert.match(startFn, /delivery === "opfs-blob"/);
     assert.match(startFn, /type:\s*"ready"/);
     const synth = extractTopLevelFunction(app, "createSyntheticVideo");
     assert.match(synth, /byteWindow\(/);
@@ -1106,7 +1269,354 @@ describe("大文件导出流式解密", () => {
     );
   });
 
-  it("约 700MB 走流式分段，短 Range 不算传完，旧请求的取消不能盖住新请求", () => {
+  it("超过 256MB、不到 4GiB 的保存写 OPFS 暂存，再用顶层 blob 链接，不用隐藏下载页", () => {
+    const app = readRoot("js/app.js");
+    const exportSrc = readRoot("js/export.js");
+    assert.match(exportSrc, /export function largeExportDelivery/);
+    const startFn = app.slice(
+      app.indexOf("async function startLargeExportStream"),
+      app.indexOf("async function filesForHandoff")
+    );
+    assert.match(startFn, /largeExportDelivery\(header\.originalSize\)/);
+    assert.doesNotMatch(startFn, /item\.size/);
+    const memoryAt = startFn.indexOf('delivery === "memory-blob"');
+    const opfsAt = startFn.indexOf('delivery === "opfs-blob"');
+    const swAt = startFn.indexOf('delivery === "service-worker"');
+    assert.ok(memoryAt > 0 && opfsAt > memoryAt && swAt > opfsAt);
+    const memory = startFn.slice(memoryAt, opfsAt);
+    assert.match(memory, /decryptPvidBlob/);
+    assert.match(memory, /new File\(/);
+    assert.match(memory, /streamDownload\s*=\s*false/);
+    assert.doesNotMatch(memory, /writeExportPlain|decryptPvidToWritable|readExportPlain/);
+    const opfs = startFn.slice(opfsAt, swAt);
+    assert.match(opfs, /writeExportPlain/);
+    assert.match(opfs, /decryptPvidToWritable/);
+    assert.match(opfs, /readExportPlain/);
+    assert.match(opfs, /expectedBytes:\s*header\.originalSize/);
+    assert.match(opfs, /streamDownload\s*=\s*false/);
+    assert.match(opfs, /plainFile\.size !== header\.originalSize/);
+    assert.doesNotMatch(opfs, /decryptPvidBlob/);
+    assert.doesNotMatch(opfs, /new File\(/);
+    assert.doesNotMatch(opfs, /gitbb-export-frame|createElement\(\s*["']iframe["']\s*\)|link\.target/);
+    assert.doesNotMatch(opfs, /removeTransferredLargeExport|performDelete|deleteEncryptedVideo/);
+    const swBranch = startFn.slice(swAt);
+    assert.match(swBranch, /streamDownload\s*=\s*true/);
+    assert.doesNotMatch(swBranch, /writeExportPlain|decryptPvidToWritable|decryptPvidBlob|createObjectURL/);
+    assert.doesNotMatch(swBranch, /gitbb-export-frame|createElement\(\s*["']iframe["']\s*\)/);
+    const saveFn = extractTopLevelFunction(app, "confirmLargeExportShare");
+    const blobBranch = saveFn.slice(saveFn.indexOf("if (!sess.plainFile)"));
+    assert.match(blobBranch, /createObjectURL/);
+    assert.match(blobBranch, /link\.download/);
+    assert.doesNotMatch(blobBranch, /link\.target/);
+    assert.doesNotMatch(blobBranch, /gitbb-export-frame|createElement\(\s*["']iframe["']\s*\)/);
+    const clickAt = blobBranch.indexOf("link.click()");
+    const removeAt = blobBranch.indexOf("removeTransferredLargeExport");
+    assert.ok(clickAt >= 0 && removeAt > clickAt);
+    const frameBranch = saveFn.slice(saveFn.indexOf("if (sess.streamDownload)"), saveFn.indexOf("if (!sess.plainFile)"));
+    assert.match(frameBranch, /ensureExportDownloadFrame/);
+    assert.match(frameBranch, /gitbb-export-frame|frame\.name/);
+  });
+
+  it("超过 256MB、不到 4GiB 点保存后仍走应用里的保存函数，加密副本还在", async () => {
+    const plainSize = DECRYPT_BLOB_MAX_BYTES + 1024 * 1024;
+    assert.equal(largeExportDelivery(plainSize), "opfs-blob");
+    const saved = await runAppBlobSave(plainSize);
+    assert.deepEqual(saved.clicks, [
+      { href: "blob:synthetic-save", download: "synthetic.mp4", target: "" },
+    ]);
+    assert.deepEqual(saved.created, ["a"]);
+    assert.equal(saved.libraryRemoved, false);
+    assert.deepEqual(saved.videos, ["vid-save"]);
+    const afterClick = exportStreamStatusLines({
+      state: "ready",
+      plainSize,
+      sentBytes: plainSize,
+      downloadStarted: true,
+      streamDownload: false,
+    });
+    assert.ok(afterClick.lines.some((line) => line.includes("仍留在 gitbb")));
+    assert.ok(afterClick.lines.some((line) => line.includes("删除图标")));
+    const note = exportSavePanelNote({ name: "synthetic.mp4", size: plainSize });
+    assert.match(note, /留在 gitbb/);
+    assert.match(note, /删除图标/);
+
+    const mid = 64 * 1024 * 1024;
+    assert.equal(largeExportDelivery(mid), "memory-blob");
+    assert.equal(exportSavePanelNote({ name: "mid.mp4", size: mid }), EXPORT_LARGE_KEEP_NOTE);
+    const midSave = await runAppBlobSave(mid);
+    assert.equal(midSave.clicks.length, 1);
+    assert.equal(midSave.clicks[0].target, "");
+    assert.equal(midSave.libraryRemoved, true);
+    assert.deepEqual(midSave.videos, []);
+  });
+
+  it("多文件导出继续下一项时，超过 256MB、不到 4GiB 的临时明文按保留时间延后删除", async () => {
+    const plainSize = DECRYPT_BLOB_MAX_BYTES + 1024 * 1024;
+    assert.equal(largeExportDelivery(plainSize), "opfs-blob");
+    const saved = await runAppBlobSave(plainSize, { hasMore: true });
+    assert.equal(saved.continued, true);
+    assert.deepEqual(saved.deletedTemps, []);
+    assert.deepEqual(saved.videos, ["vid-save", "vid-next"]);
+    const keepMs = largePlainKeepMs(plainSize);
+    const timer = saved.scheduled.find((item) => item.ms === keepMs);
+    assert.ok(timer);
+    await timer.fn();
+    assert.deepEqual(saved.deletedTemps, ["temp-save"]);
+    assert.deepEqual(saved.videos, ["vid-save", "vid-next"]);
+
+    const mid = 64 * 1024 * 1024;
+    assert.equal(largeExportDelivery(mid), "memory-blob");
+    const midSave = await runAppBlobSave(mid, { hasMore: true });
+    assert.equal(midSave.continued, true);
+    assert.deepEqual(midSave.videos, ["vid-next"]);
+    const midTimer = midSave.scheduled.find((item) => item.ms === largePlainKeepMs(mid));
+    assert.ok(midTimer);
+    await midTimer.fn();
+    assert.deepEqual(midSave.deletedTemps, []);
+  });
+
+  it("删除确认框不写这一档的「再到资料库点删除」，保存说明仍保留", () => {
+    const app = readRoot("js/app.js");
+    const sandbox = {
+      document: {
+        createElement() {
+          return {
+            textContent: "",
+            className: "",
+            children: [],
+            append(...nodes) {
+              this.children.push(...nodes);
+            },
+          };
+        },
+      },
+      PLAIN_EXPORT_WARNING,
+      exportSavePanelNote,
+      largeExportDelivery,
+      openSheet(opts) {
+        sandbox.sheet = opts;
+      },
+      startPlainExport() {},
+      performDelete() {},
+      sheet: null,
+    };
+    sandbox.globalThis = sandbox;
+    const context = createContext(sandbox);
+    runInContext(extractTopLevelFunction(app, "confirmDelete"), context);
+    const plainSize = DECRYPT_BLOB_MAX_BYTES + 1024 * 1024;
+    sandbox.item = { id: "vid-save", name: "synthetic.mp4", size: plainSize };
+    runInContext("confirmDelete(item);", context);
+    const warn = sandbox.sheet.body.children.find((node) => node.className === "alert alert-danger");
+    assert.equal(warn.textContent, PLAIN_EXPORT_WARNING);
+    assert.equal(warn.textContent.includes("删除图标"), false);
+    assert.match(exportSavePanelNote(sandbox.item), /删除图标/);
+    assert.match(
+      app.slice(app.indexOf("function showReadyToSaveSheet"), app.indexOf("function triggerPlainDownload")),
+      /exportSavePanelNote\(noteItems\)/
+    );
+
+    sandbox.item = { id: "vid-mid", name: "mid.mp4", size: 64 * 1024 * 1024 };
+    runInContext("confirmDelete(item);", context);
+    const midWarn = sandbox.sheet.body.children.find((node) => node.className === "alert alert-danger");
+    assert.equal(midWarn.textContent, `${PLAIN_EXPORT_WARNING}${EXPORT_LARGE_KEEP_NOTE}`);
+  });
+
+  it("按原始大小选择交给系统的方式，32MB 分享和 32MB 到 256MB 保存仍走原来的档", () => {
+    assert.equal(largeExportDelivery(0), "memory-blob");
+    assert.equal(largeExportDelivery(EXPORT_SHARE_MAX_BYTES), "memory-blob");
+    assert.equal(largeExportDelivery(EXPORT_SHARE_MAX_BYTES + 1), "memory-blob");
+    assert.equal(largeExportDelivery(DECRYPT_BLOB_MAX_BYTES), "memory-blob");
+    assert.equal(largeExportDelivery(DECRYPT_BLOB_MAX_BYTES + 1), "opfs-blob");
+    assert.equal(largeExportDelivery(700 * 1024 * 1024), "opfs-blob");
+    assert.equal(largeExportDelivery(EXPORT_FULL_PLAIN_MAX_BYTES), "opfs-blob");
+    assert.equal(largeExportDelivery(EXPORT_FULL_PLAIN_MAX_BYTES + 1), "service-worker");
+    assert.equal(largeExportDelivery(5 * 1024 * 1024 * 1024), "service-worker");
+
+    const small = new File([new Uint8Array(16)], "a.mp4", { type: "video/mp4" });
+    assert.equal(shouldShareExportFiles([small]), true);
+    const mid = {
+      name: "mid.mp4",
+      size: 64 * 1024 * 1024,
+      type: "video/mp4",
+    };
+    Object.setPrototypeOf(mid, File.prototype);
+    assert.equal(shouldShareExportFiles([mid]), false);
+    assert.equal(largeExportDelivery(mid.size), "memory-blob");
+
+    const app = readRoot("js/app.js");
+    const decryptFn = app.slice(
+      app.indexOf("async function decryptExportEntry"),
+      app.indexOf("function showReadyToSaveSheet")
+    );
+    assert.match(decryptFn, /decryptPvidBlob/);
+    assert.equal(decryptFn.includes("writeExportPlain"), false);
+    assert.equal(decryptFn.includes("decryptPvidToWritable"), false);
+    const saveFn = extractTopLevelFunction(app, "confirmLargeExportShare");
+    const blobBranch = saveFn.slice(saveFn.indexOf("if (!sess.plainFile)"));
+    assert.match(blobBranch, /link\.download/);
+    assert.doesNotMatch(blobBranch, /link\.target|gitbb-export-frame/);
+  });
+
+  function opfsHandoffDeletes({ stagedBytes, plainSize, userSave, outcome, streamDownload = false }) {
+    if (Number(stagedBytes) !== Number(plainSize)) return false;
+    return shouldDeleteEncryptedCopyAfterHandoff({
+      largeDownload: true,
+      streamDownload,
+      userSave,
+      outcome,
+    });
+  }
+
+  it("取消或没写完时不删库；流式下载刚开始也不删", async () => {
+    const chunkSize = 1024;
+    const plainSize = chunkSize * 3 + 20;
+    const source = {
+      size: plainSize,
+      slice(start, end) {
+        const from = Number(start) || 0;
+        const to = end == null ? plainSize : Number(end);
+        return new Blob([syntheticPlainBytes(from, to - from, chunkSize)]);
+      },
+    };
+    const { dekBytes } = await createVaultRecord("synthetic-abort", { iterations: 1_000 });
+    const dek = await importDEK(dekBytes);
+    const parts = [];
+    await encryptBlobChunked(dek, source, (chunk) => parts.push(chunk), { chunkSize });
+    const pvid = new Blob(parts);
+    const ac = new AbortController();
+    let written = 0;
+    await assert.rejects(
+      () =>
+        decryptPvidToWritable(
+          dek,
+          pvid,
+          {
+            write: async (chunk) => {
+              written += chunk.length;
+              ac.abort();
+            },
+          },
+          { signal: ac.signal }
+        ),
+      (err) => err?.code === "ABORTED"
+    );
+    assert.ok(written > 0 && written < plainSize);
+    assert.equal(
+      opfsHandoffDeletes({
+        stagedBytes: written,
+        plainSize,
+        userSave: true,
+        outcome: "download-triggered",
+      }),
+      false
+    );
+    assert.equal(
+      opfsHandoffDeletes({
+        stagedBytes: plainSize,
+        plainSize,
+        userSave: true,
+        outcome: "cancelled",
+      }),
+      false
+    );
+    assert.equal(
+      shouldDeleteEncryptedCopyAfterHandoff({
+        largeDownload: true,
+        streamDownload: true,
+        userSave: true,
+        outcome: "download-triggered",
+      }),
+      false
+    );
+  });
+
+  it("约 257MB 合成文件按块解密后，交给系统的字节与原文件一致，交出前不删库", { timeout: 300_000 }, async () => {
+    const plainSize = 257 * 1024 * 1024;
+    const chunkSize = 1024 * 1024;
+    assert.equal(largeExportDelivery(plainSize), "opfs-blob");
+    assert.equal(exportSkipsFullPlaintext(plainSize), false);
+    const source = {
+      size: plainSize,
+      slice(start, end) {
+        const from = Number(start) || 0;
+        const to = end == null ? plainSize : Number(end);
+        return new Blob([syntheticPlainBytes(from, to - from, chunkSize)]);
+      },
+    };
+    const { dekBytes } = await createVaultRecord("synthetic-257", { iterations: 1_000 });
+    const dek = await importDEK(dekBytes);
+    const parts = [];
+    await encryptBlobChunked(dek, source, (chunk) => parts.push(chunk), { chunkSize });
+    const pvid = new Blob(parts);
+    await assert.rejects(() => decryptPvidBlob(dek, pvid), (err) => err?.code === "TOO_LARGE");
+
+    const library = { present: true };
+    const filePath = join(tmpdir(), `gitbb-synthetic-${Date.now()}.bin`);
+    const fh = await open(filePath, "w");
+    let written = 0;
+    try {
+      await decryptPvidToWritable(dek, pvid, {
+        write: async (chunk) => {
+          assert.equal(library.present, true);
+          assert.equal(
+            opfsHandoffDeletes({
+              stagedBytes: written,
+              plainSize,
+              userSave: true,
+              outcome: "download-triggered",
+            }),
+            false
+          );
+          const expected = syntheticPlainBytes(written, chunk.length, chunkSize);
+          assert.equal(bytesEqual(chunk, expected), true);
+          await fh.write(Buffer.from(chunk));
+          written += chunk.length;
+        },
+      });
+      assert.equal(written, plainSize);
+      assert.equal(library.present, true);
+      assert.equal(
+        opfsHandoffDeletes({
+          stagedBytes: written,
+          plainSize,
+          userSave: false,
+          outcome: "download-triggered",
+        }),
+        false
+      );
+      assert.equal(
+        opfsHandoffDeletes({
+          stagedBytes: written,
+          plainSize,
+          userSave: true,
+          outcome: "cancelled",
+        }),
+        false
+      );
+
+      const staged = await openAsBlob(filePath);
+      const handed = staged.slice(0, staged.size, "application/octet-stream");
+      assert.equal(handed.size, plainSize);
+      assert.equal(handed.type, "application/octet-stream");
+      const reader = handed.stream().getReader();
+      let offset = 0;
+      while (offset < plainSize) {
+        const step = await reader.read();
+        if (step.done) break;
+        const expected = syntheticPlainBytes(offset, step.value.length, chunkSize);
+        assert.equal(bytesEqual(step.value, expected), true);
+        offset += step.value.length;
+        assert.equal(library.present, true);
+      }
+      assert.equal(offset, plainSize);
+      // 字节对上只说明暂存写全了。点击 blob 链接不算系统已经收完，删库由应用保存函数另行断言。
+    } finally {
+      await fh.close();
+      await unlink(filePath).catch(() => {});
+    }
+  });
+
+  it("约 700MB 的短 Range 仍不算传完；这个大小本身改走 OPFS blob", () => {
     const plainSize = 700 * 1024 * 1024;
     assert.ok(plainSize > EXPORT_SHARE_MAX_BYTES);
     assert.ok(plainSize > DECRYPT_BLOB_MAX_BYTES);
@@ -1155,9 +1665,15 @@ describe("大文件导出流式解密", () => {
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function filesForHandoff")
     );
-    assert.match(startFn, /header\.originalSize <= DECRYPT_BLOB_MAX_BYTES/);
+    assert.equal(largeExportDelivery(plainSize), "opfs-blob");
+    assert.match(startFn, /largeExportDelivery\(header\.originalSize\)/);
     assert.doesNotMatch(startFn, /item\.size <= DECRYPT_BLOB_MAX_BYTES/);
-    assert.match(startFn, /streamDownload = true/);
+    const opfs = startFn.slice(
+      startFn.indexOf('delivery === "opfs-blob"'),
+      startFn.indexOf('delivery === "service-worker"')
+    );
+    assert.match(opfs, /streamDownload\s*=\s*false/);
+    assert.doesNotMatch(opfs, /gitbb-export-frame|createElement\(\s*["']iframe["']\s*\)/);
     const endFn = extractTopLevelFunction(app, "onExportEndMessage");
     assert.match(endFn, /outcome === "partial"/);
     assert.match(endFn, /exportDownloadCoversFile/);
@@ -1170,7 +1686,7 @@ describe("大文件导出流式解密", () => {
     assert.match(swExport, /"partial"/);
     assert.match(swExport, /activeExportStreams\.get\(sid\) === record/);
     assert.match(swExport, /requestId/);
-    assert.match(sw, /gitbb-v38/);
+    assert.match(sw, /gitbb-v41/);
   });
 
 
@@ -1207,7 +1723,8 @@ describe("导出暂存不要留下明文副本", () => {
       app.indexOf("async function startLargeExportStream"),
       app.indexOf("async function filesForHandoff")
     );
-    assert.equal(/writeExportPlain|decryptPvidToWritable|readExportPlain/.test(startFn), false);
+    assert.match(startFn, /writeExportPlain/);
+    assert.match(startFn, /deleteExportPlain/);
     const endFn = extractTopLevelFunction(app, "endExportStreamSession");
     assert.match(endFn, /deleteExportPlain/);
     assert.equal(/deleteEncryptedVideo/.test(endFn), false);
@@ -1410,7 +1927,7 @@ describe("现有加密格式仍兼容", () => {
 describe("service worker", () => {
   it("缓存版本已更新，并包含新的导出模块", () => {
     const sw = readRoot("sw.js");
-    assert.match(sw, /gitbb-v38/);
+    assert.match(sw, /gitbb-v41/);
     assert.doesNotMatch(sw, /gitbb-v15/);
     assert.doesNotMatch(sw, /private-player-v2/);
     assert.doesNotMatch(sw, /private-player-v1/);
