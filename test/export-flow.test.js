@@ -36,6 +36,7 @@ import {
   plainUrlRevokeDelayMs,
   replayExport,
   EXPORT_DONE_LABEL,
+  EXPORT_APPLE_LIMIT_NOTE,
   chooseExportBundle,
   exportFlowFinished,
   shareFilesPayload,
@@ -61,6 +62,7 @@ import {
   shouldDeleteEncryptedCopyAfterHandoff,
   shouldOfferHandoffEscape,
   exportSavePanelNote,
+  exportConfirmText,
   exportDownloadPath,
   exportDownloadCoversFile,
   takeExportRequest,
@@ -162,7 +164,9 @@ async function runAppBlobSave(plainSize, options = {}) {
           setAttribute() {},
           append() {},
           click() {
-            if (tag === "a") clicks.push({ href: el.href, download: el.download, target: el.target });
+            if (tag !== "a") return;
+            if (options.clickThrows) throw new Error("click failed");
+            clicks.push({ href: el.href, download: el.download, target: el.target });
           },
           remove() {},
         };
@@ -243,6 +247,109 @@ async function runAppBlobSave(plainSize, options = {}) {
     deletedTemps,
     continued,
   };
+}
+
+/** 两个不超过 32MB 的合成文件：逐个分享，分享开始后只删当前这一个。 */
+async function runAppSmallHandoff({ shareImpl = null, times = 1 } = {}) {
+  const app = readRoot("js/app.js");
+  const a = { id: "v1", name: "a.mp4", size: 1200, mime: "video/mp4" };
+  const b = { id: "v2", name: "b.mp4", size: 1400, mime: "video/mp4" };
+  const fileA = new File([new Uint8Array(16)], "a.mp4", { type: "video/mp4" });
+  const fileB = new File([new Uint8Array(16)], "b.mp4", { type: "video/mp4" });
+  const ready = (id) => {
+    const accepted = applyExportAction(createExportSession(id), { type: "accept-warning" });
+    return applyExportAction(accepted.session, { type: "decrypt-ok" }).session;
+  };
+  const state = {
+    unlocked: true,
+    dekKey: {},
+    exportGen: 1,
+    exportShareActive: false,
+    exportBatch: { ids: ["v1", "v2"], index: 0 },
+    handoffDismissed: false,
+    catalog: { videos: [a, b] },
+    plainExport: {
+      gen: 1,
+      mode: "sequential",
+      index: 0,
+      sharing: false,
+      downloadTriggered: false,
+      url: null,
+      entries: [
+        { item: a, session: ready("v1"), file: fileA, plainReady: true, exportName: "a.mp4", exportMime: "video/mp4" },
+        { item: b, session: ready("v2"), file: fileB, plainReady: true, exportName: "b.mp4", exportMime: "video/mp4" },
+      ],
+    },
+  };
+  const shared = [];
+  const nextDecrypt = [];
+  const sandbox = {
+    state,
+    navigator: {
+      share: async (payload) => {
+        if (shareImpl) await shareImpl(payload);
+        shared.push(payload.files.map((file) => file.name));
+      },
+      canShare() {
+        return true;
+      },
+    },
+    toast() {},
+    beginBusy() {},
+    endBusy() {},
+    showReadyToSaveSheet() {},
+    showExportDoneSheet() {},
+    decryptExportEntry: async (index) => {
+      nextDecrypt.push(index);
+    },
+    releasePlainFile() {},
+    deleteExportPlain: async () => {},
+    deleteEncryptedVideo: async () => {},
+    deleteEncryptedThumb: async () => {},
+    persistCatalog: async () => {},
+    renderLibrary() {},
+    shouldShareExportFiles,
+    shouldDeleteEncryptedCopyAfterHandoff,
+    shareFilesPayload,
+    applyExportAction,
+    deletionAllowed,
+    exportFlowFinished,
+    EXPORT_SHARE_MAX_BYTES,
+    EXPORT_APPLE_LIMIT_NOTE,
+    exportStillCurrent(gen) {
+      return Boolean(state.unlocked && state.dekKey && state.plainExport && state.plainExport.gen === gen);
+    },
+    startLargeExportStream: async () => {
+      throw new Error("小文件不应改走大文件保存");
+    },
+    abortPlainExport() {},
+  };
+  sandbox.globalThis = sandbox;
+  const context = createContext(sandbox);
+  const source = [
+    extractTopLevelFunction(app, "exportEntryPlainReady"),
+    extractTopLevelFunction(app, "materializeExportFile"),
+    extractTopLevelFunction(app, "filesForHandoff"),
+    extractTopLevelFunction(app, "exportEntriesAreLarge"),
+    extractTopLevelFunction(app, "canShareFiles"),
+    extractTopLevelFunction(app, "performDelete"),
+    extractTopLevelFunction(app, "removePresentedExport"),
+    extractTopLevelFunction(app, "handoffPlainExport"),
+  ].join("\n");
+  runInContext(source, context);
+  const steps = [];
+  for (let i = 0; i < times; i += 1) {
+    runInContext("resultPromise = handoffPlainExport(1);", context);
+    await sandbox.resultPromise;
+    steps.push({
+      videos: Array.from(state.catalog.videos, (video) => String(video.id)),
+      shared: shared.map((names) => Array.from(names, (name) => String(name))),
+      nextDecrypt: Array.from(nextDecrypt),
+      index: state.plainExport?.index ?? null,
+    });
+    if (!state.plainExport) break;
+  }
+  return steps;
 }
 
 function randomBytes(size) {
@@ -649,25 +756,34 @@ describe("大文件导出流式解密", () => {
     assert.equal(/function finishLargeDownloadKeepCopy/.test(app), false);
   });
 
-  it("大文件请点保存面板不用移除说明，小文件仍用原 EXPORT_REMOVE_NOTE", () => {
+  it("导出说明各档同一句短文案，不再按大小叠成相反的两段", () => {
     const small = { name: "a.mp4", size: 1024 };
     const large = { name: "b.mp4", size: EXPORT_SHARE_MAX_BYTES + 1 };
-    assert.equal(exportSavePanelNote(small), EXPORT_REMOVE_NOTE);
-    assert.equal(exportSavePanelNote([small]), EXPORT_REMOVE_NOTE);
+    const opfs = { name: "c.mp4", size: DECRYPT_BLOB_MAX_BYTES + 1 };
+    assert.equal(exportSavePanelNote(small), EXPORT_LARGE_KEEP_NOTE);
     assert.equal(exportSavePanelNote(large), EXPORT_LARGE_KEEP_NOTE);
-    assert.equal(exportSavePanelNote([large]), EXPORT_LARGE_KEEP_NOTE);
-    const mixed = exportSavePanelNote([small, large]);
-    assert.ok(mixed.includes(EXPORT_LARGE_KEEP_NOTE));
-    assert.ok(mixed.includes(EXPORT_REMOVE_NOTE));
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /本机解密|系统分享|存储到文件/);
-    assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /已改为/);
-    assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /仍会保留/);
-    assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /点「确定」后才会从 gitbb 移除/);
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /不会移除/);
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /点保存之前|没能开始保存/);
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /交给系统|一旦/);
-    assert.match(EXPORT_REMOVE_NOTE, /会立刻从 gitbb 里移除/);
+    assert.equal(exportSavePanelNote(opfs), EXPORT_LARGE_KEEP_NOTE);
+    assert.equal(exportSavePanelNote([small, large, opfs]), EXPORT_LARGE_KEEP_NOTE);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /保存开始后会从 gitbb 移除/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /还没开始保存则仍留在库里/);
+    assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /删除图标|留在 gitbb|百度网盘|仍会保留/);
     assert.notEqual(EXPORT_LARGE_KEEP_NOTE, EXPORT_LARGE_DOWNLOAD_NOTE);
+    assert.match(EXPORT_REMOVE_NOTE, /会立刻从 gitbb 里移除/);
+
+    const one = exportConfirmText({ name: "合成.mp4", size: opfs.size });
+    const many = exportConfirmText([small, large]);
+    assert.equal(
+      one,
+      "将在本机解密「合成.mp4」并交给系统保存；保存开始后会从 gitbb 移除，还没开始则仍留在库里。导出的是未加密原视频，不再受播放器密码或面容保护。"
+    );
+    assert.equal(
+      many,
+      "将在本机逐个解密这 2 个文件并交给系统保存；每保存开始一个，就从 gitbb 移除这一个。导出的是未加密原视频，不再受播放器密码或面容保护。"
+    );
+    assert.equal(one.split("。").filter(Boolean).length, 2);
+    assert.equal(many.split("。").filter(Boolean).length, 2);
+    assert.doesNotMatch(one, /删除图标|留在 gitbb|百度网盘|手动/);
+    assert.doesNotMatch(many, /删除图标|留在 gitbb|百度网盘/);
 
     const app = readRoot("js/app.js");
     const warningFn = app.slice(
@@ -682,13 +798,12 @@ describe("大文件导出流式解密", () => {
       app.indexOf("function showReadyToSaveSheet"),
       app.indexOf("function triggerPlainDownload")
     );
-    assert.match(warningFn, /exportSavePanelNote\(list\)/);
-    assert.match(deleteFn, /exportSavePanelNote\(item\)/);
-    assert.match(sheetFn, /exportSavePanelNote\(noteItems\)/);
-    assert.equal(warningFn.includes("remove.textContent = EXPORT_REMOVE_NOTE"), false);
-    assert.equal(deleteFn.includes("${PLAIN_EXPORT_WARNING}${EXPORT_REMOVE_NOTE}"), false);
-    assert.equal(sheetFn.includes("${PLAIN_EXPORT_WARNING}${EXPORT_REMOVE_NOTE}"), false);
-    assert.equal((app.match(/exportSavePanelNote\(/g) || []).length, 3);
+    assert.match(warningFn, /exportConfirmText\(list\)/);
+    assert.doesNotMatch(warningFn, /删除图标|百度网盘|留在 gitbb|将直接保存/);
+    assert.match(deleteFn, /删除后无法恢复/);
+    assert.doesNotMatch(deleteFn, /exportSavePanelNote|删除图标|PLAIN_EXPORT_WARNING/);
+    assert.match(sheetFn, /保存开始后会从 gitbb 移除|保存开始后只移除这一个/);
+    assert.doesNotMatch(sheetFn, /exportSavePanelNote|PLAIN_EXPORT_WARNING|因苹果系统限制/);
   });
 
 
@@ -1094,8 +1209,9 @@ describe("大文件导出流式解密", () => {
   it("问题 15：大文件交接文案指向系统分享「存储到文件」（本轮顺带弱化预览/网盘依赖）", () => {
     assert.equal(exportLargeDownloadMime(), "application/octet-stream");
     assert.match(EXPORT_LARGE_SAVE_TO_FILES_HINT, /存储到文件/);
-    assert.match(EXPORT_LARGE_SAVE_TO_FILES_HINT, /系统分享|分享/);
-    assert.match(EXPORT_LARGE_KEEP_NOTE, /存储到文件/);
+    assert.match(EXPORT_LARGE_SAVE_TO_FILES_HINT, /保存开始后会从 gitbb 移除/);
+    assert.doesNotMatch(EXPORT_LARGE_SAVE_TO_FILES_HINT, /删除图标|留在 gitbb/);
+    assert.match(EXPORT_LARGE_KEEP_NOTE, /保存开始后会从 gitbb 移除/);
     assert.doesNotMatch(EXPORT_LARGE_KEEP_NOTE, /百度网盘/);
 
     const app = readRoot("js/app.js");
@@ -1317,7 +1433,7 @@ describe("大文件导出流式解密", () => {
     assert.match(frameBranch, /gitbb-export-frame|frame\.name/);
   });
 
-  it("超过 256MB、不到 4GiB 点保存后仍走应用里的保存函数，加密副本还在", async () => {
+  it("超过 256MB、不到 4GiB 点保存成功后从库里移除，保存没能开始则留下", async () => {
     const plainSize = DECRYPT_BLOB_MAX_BYTES + 1024 * 1024;
     assert.equal(largeExportDelivery(plainSize), "opfs-blob");
     const saved = await runAppBlobSave(plainSize);
@@ -1325,20 +1441,27 @@ describe("大文件导出流式解密", () => {
       { href: "blob:synthetic-save", download: "synthetic.mp4", target: "" },
     ]);
     assert.deepEqual(saved.created, ["a"]);
-    assert.equal(saved.libraryRemoved, false);
-    assert.deepEqual(saved.videos, ["vid-save"]);
+    assert.equal(saved.libraryRemoved, true);
+    assert.deepEqual(saved.videos, []);
     const afterClick = exportStreamStatusLines({
       state: "ready",
       plainSize,
       sentBytes: plainSize,
       downloadStarted: true,
+      libraryRemoved: true,
       streamDownload: false,
     });
-    assert.ok(afterClick.lines.some((line) => line.includes("仍留在 gitbb")));
-    assert.ok(afterClick.lines.some((line) => line.includes("删除图标")));
+    assert.ok(afterClick.lines.some((line) => line.includes("已从 gitbb 移除")));
+    assert.equal(afterClick.lines.some((line) => line.includes("删除图标")), false);
+    assert.equal(afterClick.lines.some((line) => line.includes("仍留在 gitbb")), false);
     const note = exportSavePanelNote({ name: "synthetic.mp4", size: plainSize });
-    assert.match(note, /留在 gitbb/);
-    assert.match(note, /删除图标/);
+    assert.match(note, /保存开始后会从 gitbb 移除/);
+    assert.doesNotMatch(note, /删除图标|留在 gitbb/);
+
+    const failed = await runAppBlobSave(plainSize, { clickThrows: true });
+    assert.deepEqual(failed.clicks, []);
+    assert.equal(failed.libraryRemoved, false);
+    assert.deepEqual(failed.videos, ["vid-save"]);
 
     const mid = 64 * 1024 * 1024;
     assert.equal(largeExportDelivery(mid), "memory-blob");
@@ -1356,13 +1479,13 @@ describe("大文件导出流式解密", () => {
     const saved = await runAppBlobSave(plainSize, { hasMore: true });
     assert.equal(saved.continued, true);
     assert.deepEqual(saved.deletedTemps, []);
-    assert.deepEqual(saved.videos, ["vid-save", "vid-next"]);
+    assert.deepEqual(saved.videos, ["vid-next"]);
     const keepMs = largePlainKeepMs(plainSize);
     const timer = saved.scheduled.find((item) => item.ms === keepMs);
     assert.ok(timer);
     await timer.fn();
     assert.deepEqual(saved.deletedTemps, ["temp-save"]);
-    assert.deepEqual(saved.videos, ["vid-save", "vid-next"]);
+    assert.deepEqual(saved.videos, ["vid-next"]);
 
     const mid = 64 * 1024 * 1024;
     assert.equal(largeExportDelivery(mid), "memory-blob");
@@ -1406,19 +1529,19 @@ describe("大文件导出流式解密", () => {
     const plainSize = DECRYPT_BLOB_MAX_BYTES + 1024 * 1024;
     sandbox.item = { id: "vid-save", name: "synthetic.mp4", size: plainSize };
     runInContext("confirmDelete(item);", context);
-    const warn = sandbox.sheet.body.children.find((node) => node.className === "alert alert-danger");
-    assert.equal(warn.textContent, PLAIN_EXPORT_WARNING);
-    assert.equal(warn.textContent.includes("删除图标"), false);
-    assert.match(exportSavePanelNote(sandbox.item), /删除图标/);
+    const lead = sandbox.sheet.body.children[0];
+    assert.equal(lead.textContent, "将从本机删除「synthetic.mp4」。删除后无法恢复，除非你有备份。");
+    assert.equal(sandbox.sheet.body.children.some((node) => String(node.textContent).includes("删除图标")), false);
+    assert.doesNotMatch(exportSavePanelNote(sandbox.item), /删除图标/);
     assert.match(
       app.slice(app.indexOf("function showReadyToSaveSheet"), app.indexOf("function triggerPlainDownload")),
-      /exportSavePanelNote\(noteItems\)/
+      /保存开始后只移除这一个/
     );
 
     sandbox.item = { id: "vid-mid", name: "mid.mp4", size: 64 * 1024 * 1024 };
     runInContext("confirmDelete(item);", context);
-    const midWarn = sandbox.sheet.body.children.find((node) => node.className === "alert alert-danger");
-    assert.equal(midWarn.textContent, `${PLAIN_EXPORT_WARNING}${EXPORT_LARGE_KEEP_NOTE}`);
+    const midLead = sandbox.sheet.body.children[0];
+    assert.equal(midLead.textContent, "将从本机删除「mid.mp4」。删除后无法恢复，除非你有备份。");
   });
 
   it("按原始大小选择交给系统的方式，32MB 分享和 32MB 到 256MB 保存仍走原来的档", () => {
@@ -1752,6 +1875,26 @@ describe("导出流程", () => {
     assert.deepEqual(uniqueExportIds(["b", "a", "b", "", null, "a", "c"]), ["b", "a", "c"]);
   });
 
+  it("两个不超过 32MB 的合成文件可以逐个保存，保存开始后只移除当前这一个", async () => {
+    const steps = await runAppSmallHandoff({ times: 2 });
+    assert.deepEqual(steps[0].shared, [["a.mp4"]]);
+    assert.deepEqual(steps[0].videos, ["v2"]);
+    assert.deepEqual(steps[0].nextDecrypt, [1]);
+    assert.equal(steps[0].index, 1);
+    assert.deepEqual(steps[1].shared, [["a.mp4"], ["b.mp4"]]);
+    assert.deepEqual(steps[1].videos, []);
+
+    const failed = await runAppSmallHandoff({
+      times: 1,
+      shareImpl: async () => {
+        throw Object.assign(new Error("share did not open"), { name: "NotAllowedError" });
+      },
+    });
+    assert.deepEqual(failed[0].shared, []);
+    assert.deepEqual(failed[0].videos, ["v1", "v2"]);
+    assert.deepEqual(failed[0].nextDecrypt, []);
+  });
+
   it("多个文件只呈现一次分享，呈现之后一起移除；呈现前取消不移除", () => {
     const ids = ["v1", "v2", "v3"];
     assert.deepEqual(idsRemovedOnPresentation(ids, "share-resolved"), ids);
@@ -1863,13 +2006,13 @@ describe("文件名与说明", () => {
   it("界面在导出前写明未加密，分享面板打开后移除，不再询问是否保存成功", () => {
     assert.equal(PLAIN_EXPORT_WARNING, "导出的是未加密原视频，不再受播放器密码或面容保护。");
     assert.ok(EXPORT_HELP_PARAGRAPHS.some((line) => line.includes(PLAIN_EXPORT_WARNING)));
-    assert.ok(EXPORT_HELP_PARAGRAPHS.some((line) => line.includes(EXPORT_REMOVE_NOTE)));
+    assert.ok(EXPORT_HELP_PARAGRAPHS.some((line) => line.includes("保存开始后会从 gitbb 移除")));
     assert.ok(EXPORT_HELP_PARAGRAPHS.every((line) => !line.includes("已经保存成功")));
+    assert.ok(EXPORT_HELP_PARAGRAPHS.every((line) => !line.includes("删除图标")));
     const app = readRoot("js/app.js");
     const html = readRoot("index.html");
     const readme = readRoot("README.md");
-    assert.ok(app.includes("PLAIN_EXPORT_WARNING"));
-    assert.ok(app.includes("EXPORT_REMOVE_NOTE"));
+    assert.ok(app.includes("exportConfirmText"));
     assert.ok(app.includes("解密导出"));
     assert.ok(!app.includes("已经保存成功"));
     assert.ok(html.includes(PLAIN_EXPORT_WARNING));
