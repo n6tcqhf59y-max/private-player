@@ -22,14 +22,9 @@ export const EXPORT_APPLE_LIMIT_NOTE =
   "因苹果系统限制，无法一次性导出完毕，请逐个确认导出。";
 
 export const EXPORT_HELP_PARAGRAPHS = [
-  "点右上角「选择」，勾选一个或多个文件，再点「解密导出」。也可以在单个文件的删除框里点「解密导出」。",
-  "确认导出之前会先说明这是未加密原视频，并且分享面板打开后会从 gitbb 里移除。",
-  "如果系统能一次接收选中的视频，点一次「保存到系统…」就会全部交出去。",
-  EXPORT_APPLE_LIMIT_NOTE,
-  "请在系统分享里把文件存到「文件」、相册，或你自己的网盘。gitbb 不会把视频上传到开发者的服务器。网页应用不能直接写回原来的相册或文件夹。",
-  `${PLAIN_EXPORT_WARNING}拿到该文件的人无需路径或面容即可播放。`,
-  EXPORT_REMOVE_NOTE,
-  "点「保存到系统…」之前如果取消，加密副本不会移除。解密失败、密钥不对，或分享面板没能打开，也不会移除。",
+  "点「选择」勾选文件，再点「解密导出」。也可以在删除框里点「解密导出」。",
+  PLAIN_EXPORT_WARNING,
+  "保存开始后会从 gitbb 移除；还没开始保存则仍留在库里。多个文件会逐个保存。",
 ];
 
 const MIME_EXT = {
@@ -171,18 +166,23 @@ export function largeSavePreparingLines(size) {
 
 /** 大文件：解密完成后由用户点「保存到文件」，交给系统下载，不走会杀页的 Web Share。 */
 export const EXPORT_LARGE_SAVE_TO_FILES_HINT =
-  "解密完成后点「保存到文件」。系统会下载，或打开分享让你选「存储到文件」。文件一旦交给系统，加密副本会立刻从 gitbb 移除，即使你关掉面板也一样。点保存之前取消则不会移除。";
+  "请点「保存到文件」，再选「存储到文件」。保存开始后会从 gitbb 移除。";
 
-/** 超过 256MB、不到 4GiB：点击 blob 链接无法确认系统已收完整份，加密副本留在库里。 */
-export const EXPORT_OPFS_BLOB_KEEP_NOTE =
-  "这个大小的文件点「保存到文件」后，网页无法确认系统是否收完整份，加密副本会留在 gitbb。" +
-  "请到「文件」里确认已经保存成功，再回到资料库，点该视频右上角的删除图标，然后点「删除」。" +
-  "点保存之前停止、解密失败或保存没能开始，也不会移除。";
-
-/** 点「保存到系统」之前的说明：大文件先本机解密，再交给系统；交给系统后立刻删库。 */
+/** 各档同一句，避免叠成两段相反的话。 */
 export const EXPORT_LARGE_KEEP_NOTE =
-  "文件较大，点保存后将先在本机解密，再点「保存到文件」交给系统「存储到文件」。" +
-  "文件一旦交给系统就会从 gitbb 移除，即使取消面板也一样。点保存之前停止、解密失败或没能开始保存，则不会移除。";
+  "保存开始后会从 gitbb 移除；还没开始保存则仍留在库里。";
+
+/** 导出确认弹窗。两句：要做什么，以及未加密、保存开始后才移除。 */
+export function exportConfirmText(items) {
+  const list = Array.isArray(items) ? items : items ? [items] : [];
+  const count = list.length;
+  const name = list[0]?.name || "未命名视频";
+  const lead =
+    count > 1
+      ? `将在本机逐个解密这 ${count} 个文件并交给系统保存；每保存开始一个，就从 gitbb 移除这一个。`
+      : `将在本机解密「${name}」并交给系统保存；保存开始后会从 gitbb 移除，还没开始则仍留在库里。`;
+  return `${lead}${PLAIN_EXPORT_WARNING}`;
+}
 
 /**
  * 大文件直出响应使用的 Content-Type。
@@ -192,25 +192,9 @@ export function exportLargeDownloadMime() {
   return "application/octet-stream";
 }
 
-/**
- * 「请点保存」及同类导出说明：大文件先解密再分享，保存成功后移除；小文件仍用分享后移除说明。
- * 混选时两句都给出，以免小文件仍走 Web Share 时丢掉原移除说明。
- */
-export function exportSavePanelNote(items) {
-  const list = Array.isArray(items) ? items : items ? [items] : [];
-  const hasOpfs = list.some((item) => largeExportDelivery(Number(item?.size) || 0) === "opfs-blob");
-  const hasOtherLarge = list.some((item) => {
-    const n = Number(item?.size) || 0;
-    return n > EXPORT_SHARE_MAX_BYTES && largeExportDelivery(n) !== "opfs-blob";
-  });
-  const hasSmall = list.some((item) => (Number(item?.size) || 0) <= EXPORT_SHARE_MAX_BYTES);
-  if (!hasOpfs && hasOtherLarge && hasSmall) return `${EXPORT_LARGE_KEEP_NOTE}${EXPORT_REMOVE_NOTE}`;
-  if (!hasOpfs && hasOtherLarge) return EXPORT_LARGE_KEEP_NOTE;
-  if (!hasOpfs) return EXPORT_REMOVE_NOTE;
-  let text = EXPORT_OPFS_BLOB_KEEP_NOTE;
-  if (hasOtherLarge) text += EXPORT_LARGE_KEEP_NOTE;
-  if (hasSmall) text += EXPORT_REMOVE_NOTE;
-  return text;
+/** 各档同一句短说明，不再按大小拼成相反的两段。 */
+export function exportSavePanelNote() {
+  return EXPORT_LARGE_KEEP_NOTE;
 }
 
 /**
@@ -754,91 +738,60 @@ export function reduceExportStream(session, event) {
 }
 
 export function exportStreamStatusLines(session, { wakeLockOk = true } = {}) {
-  const name = session?.fileName || "视频";
   const total = Number(session?.plainSize) || 0;
   const sent = Math.min(Number(session?.sentBytes) || 0, total || Number.MAX_SAFE_INTEGER);
   const pct = total > 0 ? Math.min(100, Math.floor((sent / total) * 100)) : 0;
   const lines = [];
   const state = session?.state || "preflight";
+  const stayAwake = wakeLockOk ? "" : "请保持屏幕常亮。";
   if (state === "starting" && session?.streamDownload) {
-    lines.push("下载已经开始。只解密正在读取的字节，不会把整段明文放进内存。");
-    lines.push("若系统还没开始读，加密副本仍留在库里。请留在本应用直到下载结束。");
+    lines.push("下载已开始，只解密正在读取的部分。");
+    lines.push("若系统还没开始读，加密副本仍留在库里。");
   } else if (state === "starting") {
-    lines.push("正在本机解密。完成后请点「保存到文件」，系统会下载到「文件」。");
-    lines.push(
-      largeExportDelivery(total) === "opfs-blob" ? EXPORT_OPFS_BLOB_KEEP_NOTE : EXPORT_LARGE_SAVE_TO_FILES_HINT
-    );
-    if (!wakeLockOk) {
-      lines.push("请保持屏幕常亮。若常自动锁屏，可临时把系统自动锁定设为永不。");
-    } else {
-      lines.push("请保持屏幕常亮并留在本应用。");
-    }
+    lines.push(`正在解密。${EXPORT_LARGE_SAVE_TO_FILES_HINT}`);
+    lines.push(EXPORT_LARGE_KEEP_NOTE);
   } else if (state === "streaming") {
     lines.push(`正在解密 ${formatBytesSafe(sent)} / ${formatBytesSafe(total)}（${pct}%）`);
-    if (session?.etaSec == null) {
+    if (session?.streamDownload) {
+      lines.push("系统读到哪里就解密到哪里。");
+    } else if (session?.etaSec == null) {
       lines.push("正在测速…");
     } else {
-      const eta = formatExportEta(session.etaSec);
-      lines.push(`解密中。预计还需${eta}（会随实际速度变化）。`);
-    }
-    if (session?.streamDownload) {
-      lines.push("系统读到哪里就解密到哪里。请在系统里选「存储到文件」。");
-    } else {
-      lines.push("解密完成后请点「保存到文件」。");
-      lines.push(
-        largeExportDelivery(total) === "opfs-blob" ? EXPORT_OPFS_BLOB_KEEP_NOTE : EXPORT_LARGE_SAVE_TO_FILES_HINT
-      );
-    }
-    if (!wakeLockOk) {
-      lines.push("若常自动锁屏，可临时把系统自动锁定设为永不。");
+      lines.push(`预计还需${formatExportEta(session.etaSec)}。`);
     }
   } else if (state === "stalled") {
     lines.push(`正在解密 ${formatBytesSafe(sent)} / ${formatBytesSafe(total)}（${pct}%）`);
     lines.push("解密好像停住了。");
   } else if (state === "ready" && session?.streamDownload && !session?.downloadStarted) {
-    lines.push("这个视频较大，不会先解密出整份明文，也不会用系统分享。");
-    lines.push("请点「保存到文件」。下载开始后只解密正在读取的部分，再交给系统保存。");
-    lines.push("下载真正开始之前取消，加密副本不会移除。");
+    lines.push("请点「保存到文件」。下载开始前取消，库内原件仍在。");
   } else if (state === "ready") {
-    lines.push(`解密已完成（${formatBytesSafe(total)}）。`);
     if (session?.libraryRemoved) {
-      lines.push("已交给系统。这条加密视频已从 gitbb 移除。");
-      lines.push("请到「文件」里确认。关掉系统面板也不会把这一份留在 gitbb。");
+      lines.push("已开始保存，这条视频已从 gitbb 移除。");
     } else if (session?.libraryRemoveFailed) {
-      lines.push("没能从 gitbb 移除这条加密视频，它仍在库里。");
+      lines.push("没能从 gitbb 移除，它仍在库里。");
     } else if (session?.downloadStarted) {
-      if (largeExportDelivery(total) === "opfs-blob") {
-        lines.push("已开始保存。网页无法确认系统是否收完整份，这条加密视频仍留在 gitbb。");
-        lines.push("请到「文件」里确认保存成功。确认后回到资料库，点该视频右上角的删除图标，再点「删除」。");
-      } else {
-        lines.push("已开始保存。正在从 gitbb 移除…");
-        lines.push("若系统打开的是预览，请在分享里选「存储到文件」。");
-      }
+      lines.push("已开始保存，正在从 gitbb 移除。");
     } else {
-      lines.push("请点「保存到文件」。原视频交给系统下载，不会整段放进内存。");
-      lines.push(
-        largeExportDelivery(total) === "opfs-blob" ? EXPORT_OPFS_BLOB_KEEP_NOTE : EXPORT_LARGE_SAVE_TO_FILES_HINT
-      );
+      lines.push("解密完成。请点「保存到文件」。保存开始后会从 gitbb 移除。");
     }
   } else if (state === "transferred") {
-    lines.push(`解密与系统保存已完成（${formatBytesSafe(total)}）。`);
     if (session?.libraryRemoved) {
-      lines.push("这条加密视频已从 gitbb 移除。");
+      lines.push("已从 gitbb 移除。");
       lines.push("点「确定」关闭本面板并回到资料库。");
     } else if (session?.libraryRemoveFailed) {
-      lines.push("没能从 gitbb 移除这条加密视频，它仍在库里。");
+      lines.push("没能从 gitbb 移除，它仍在库里。");
       lines.push("点「确定」关闭本面板并回到资料库。");
     } else if (session?.saveConfirmed) {
-      lines.push("系统分享已完成，正在从 gitbb 移除…");
+      lines.push("正在从 gitbb 移除…");
     } else {
-      lines.push("请在系统分享里选「存储到文件」。若已取消，文件仍留在库里。");
-      lines.push(EXPORT_LARGE_SAVE_TO_FILES_HINT);
+      lines.push("请选「存储到文件」。若已取消，文件仍留在库里。");
     }
   } else if (state === "interrupted" || state === "failed" || state === "cancelled") {
     lines.push(exportFailText(session?.failReason));
   } else {
     lines.push("正在准备保存…");
   }
+  if (stayAwake && (state === "starting" || state === "streaming")) lines.push(stayAwake);
   return { title: exportStreamTitle(state), lines, progressRatio: total > 0 ? sent / total : 0 };
 }
 

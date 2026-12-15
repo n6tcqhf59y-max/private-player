@@ -104,8 +104,6 @@ import {
 } from "./util.js";
 import {
   EXPORT_HELP_PARAGRAPHS,
-  EXPORT_REMOVE_NOTE,
-  PLAIN_EXPORT_WARNING,
   applyExportAction,
   createExportSession,
   deletionAllowed,
@@ -114,7 +112,6 @@ import {
   plainUrlRevokeDelayMs,
   shouldSuppressAutoLock,
   EXPORT_APPLE_LIMIT_NOTE,
-  EXPORT_LARGE_KEEP_NOTE,
   EXPORT_SHARE_MAX_BYTES,
   EXPORT_STREAM_TEMP_KEEP_MS,
   EXPORT_START_TIMEOUT_MS,
@@ -140,13 +137,12 @@ import {
   shouldOfferHandoffEscape,
   exportDownloadCoversFile,
   takeExportRequest,
-  exportSavePanelNote,
+  exportConfirmText,
   exportDownloadPath,
   exportLargeDownloadMime,
   largeExportDelivery,
   EXPORT_PROGRESS_INTERVAL_MS,
   byteWindow,
-  EXPORT_LARGE_SAVE_TO_FILES_HINT,
   EXPORT_DONE_LABEL,
   chooseExportBundle,
   exportFlowFinished,
@@ -1296,45 +1292,10 @@ function waitUntilVisible(timeoutMs) {
 
 function plainExportWarningBody(items) {
   const list = Array.isArray(items) ? items : [items];
-  const names = list.map((item) => item.name || "未命名视频").join("、");
   const wrap = document.createElement("div");
   const lead = document.createElement("p");
-  lead.textContent =
-    list.length > 1
-      ? `将只在这台设备上解密这 ${list.length} 个文件（${names}）。系统若能一次接收，就只打开一次分享；否则${EXPORT_APPLE_LIMIT_NOTE}不会上传，也不能直接写回原来的相册或文件夹。`
-      : `将只在这台设备上把「${names}」解密成原视频，再交给系统分享。不会上传，也不能直接写回原来的相册或文件夹。`;
-  const warn = document.createElement("p");
-  warn.className = "alert alert-danger";
-  warn.textContent = PLAIN_EXPORT_WARNING;
-  const remove = document.createElement("p");
-  remove.className = "alert alert-danger";
-  remove.textContent = exportSavePanelNote(list);
-  wrap.append(lead, warn, remove);
-  if (allLargeExportItems(list)) {
-    const big = document.createElement("p");
-    big.textContent =
-      "将直接保存，不会先在手机上生成一份明文副本。请优先选「存储到文件」；若系统弹出预览或「在某某应用中打开」（例如百度网盘），点「更多…」再选「存储到文件」。点「保存到文件」并把原视频交给系统之后，这条加密视频会立刻从 gitbb 移除，即使你关掉系统面板也一样。点保存之前停止、解密失败或没能开始保存，都不会移除。请保持屏幕常亮并留在本应用。";
-    wrap.append(big);
-    const needSpace = list.some((item) => (Number(item.size) || 0) >= 1024 * 1024 * 1024);
-    if (needSpace) {
-      const space = document.createElement("p");
-      const biggest = Math.max(...list.map((item) => Number(item.size) || 0));
-      space.textContent = `请确认 iPhone 可用空间大于 ${formatBytes(biggest + 1024 * 1024 * 1024)}（设置 › 通用 › iPhone 储存空间）。`;
-      wrap.append(space);
-    }
-    if (!navigator.wakeLock?.request) {
-      const wl = document.createElement("p");
-      wl.textContent = "若常自动锁屏，可临时把系统自动锁定设为永不。";
-      wrap.append(wl);
-    }
-  } else {
-    const large = list.filter((item) => item.size > LARGE_FILE_BYTES);
-    if (large.length) {
-      const big = document.createElement("p");
-      big.textContent = `${large.map((item) => item.name || "未命名视频").join("、")} 体积较大，请保持屏幕常亮并留在本应用。`;
-      wrap.append(big);
-    }
-  }
+  lead.textContent = exportConfirmText(list);
+  wrap.append(lead);
   return wrap;
 }
 
@@ -1392,13 +1353,7 @@ function confirmDelete(item) {
   const wrap = document.createElement("div");
   const lead = document.createElement("p");
   lead.textContent = `将从本机删除「${name}」。删除后无法恢复，除非你有备份。`;
-  const warn = document.createElement("p");
-  warn.className = "alert alert-danger";
-  // 这一档的保存说明写着「再到资料库点删除」，放进删除确认框会自相矛盾。保存面板仍用原文。
-  const panelNote =
-    largeExportDelivery(Number(item?.size) || 0) === "opfs-blob" ? "" : exportSavePanelNote(item);
-  warn.textContent = `${PLAIN_EXPORT_WARNING}${panelNote}`;
-  wrap.append(lead, warn);
+  wrap.append(lead);
   openSheet({
     title: "删除这部视频？",
     body: wrap,
@@ -1630,8 +1585,7 @@ async function decryptExportEntry(index, gen, options = {}) {
   try {
     const totalCount = exp.entries.length;
     const label = `${index + 1} / ${totalCount} ${entry.item.name || ""}`;
-    const prefix = exp.mode === "sequential" ? `${EXPORT_APPLE_LIMIT_NOTE} ` : "";
-    showProgress("正在本机解密", `${prefix}第 ${label}`, 0);
+    showProgress("正在本机解密", `第 ${label}`, 0);
     const enc = await readEncryptedVideo(entry.item.id);
     if (!exportStillCurrent(gen)) return false;
     if (!enc) {
@@ -1655,7 +1609,7 @@ async function decryptExportEntry(index, gen, options = {}) {
         if (!exportStillCurrent(gen)) return;
         showProgress(
           "正在本机解密",
-          `${prefix}第 ${label}（${formatBytes(done)} / ${formatBytes(total || entry.item.size || 0)}）`,
+          `第 ${label}（${formatBytes(done)} / ${formatBytes(total || entry.item.size || 0)}）`,
           total ? done / total : 0
         );
       },
@@ -1705,22 +1659,14 @@ function showReadyToSaveSheet(gen) {
   }
   const wrap = document.createElement("div");
   const lead = document.createElement("p");
-  const noteItems = sequential ? [current?.item] : exp.entries.map((entry) => entry.item);
-  const panelNote = exportSavePanelNote(noteItems);
-  const allLarge = noteItems.every((item) => (Number(item?.size) || 0) > EXPORT_SHARE_MAX_BYTES);
   if (sequential) {
-    lead.textContent = allLarge
-      ? `${EXPORT_APPLE_LIMIT_NOTE}第 ${exp.index + 1} / ${exp.entries.length}：「${exportEntryDisplayName(current)}」已解密。请点「保存到系统…」。`
-      : `${EXPORT_APPLE_LIMIT_NOTE}第 ${exp.index + 1} / ${exp.entries.length}：「${exportEntryDisplayName(current)}」已解密。请点「保存到系统…」。面板打开后只移除这一个。`;
+    lead.textContent = `第 ${exp.index + 1} / ${exp.entries.length}：「${exportEntryDisplayName(current)}」已解密。请点「保存到系统…」。保存开始后只移除这一个。`;
   } else if (exp.entries.length === 1) {
-    lead.textContent = `「${exportEntryDisplayName(exp.entries[0])}」已在本机解密。请点一次「保存到系统…」。这是原视频。网页应用不能直接写回相册。`;
+    lead.textContent = `「${exportEntryDisplayName(exp.entries[0])}」已解密。请点「保存到系统…」。保存开始后会从 gitbb 移除。`;
   } else {
-    lead.textContent = `这 ${exp.entries.length} 个视频已在本机解密。请点一次「保存到系统…」，它们会一起出现在同一次系统分享里。`;
+    lead.textContent = `这 ${exp.entries.length} 个视频已解密。请点「保存到系统…」。保存开始后会从 gitbb 移除。`;
   }
-  const warn = document.createElement("p");
-  warn.className = "alert alert-danger";
-  warn.textContent = `${PLAIN_EXPORT_WARNING}${panelNote}`;
-  wrap.append(lead, warn);
+  wrap.append(lead);
   openSheet({
     title: "请点保存",
     body: wrap,
@@ -1773,11 +1719,6 @@ function exportHiddenMs() {
 
 function isLargeExportItem(item) {
   return (Number(item?.size) || 0) > EXPORT_SHARE_MAX_BYTES;
-}
-
-function allLargeExportItems(items) {
-  const list = Array.isArray(items) ? items : [];
-  return list.length > 0 && list.every(isLargeExportItem);
 }
 
 async function tryExportWakeLock() {
@@ -1936,13 +1877,10 @@ link.remove();
   sess.downloadStarted = true;
   state.handoffDismissed = false;
   bumpActivity();
-  // 32MB 到 256MB：点击后仍删除。明文暂存留着等系统拷完；点保存之前的取消不会走到这里。
-  // 超过 256MB、不到 4GiB：blob 下载没有「系统已收完整份」的回调。点击不算交出，加密副本留在库里。
-  if (
-    largeExportDelivery(sess.plainSize) !== "opfs-blob" &&
-    !sess.libraryRemoved &&
-    !sess.libraryRemoveStarted
-  ) {
+  // 浏览器已经接受这次下载，才删库内加密副本。点保存之前取消、解密失败、click 抛错都到不了这里。
+  // 不超过 4GiB 的 blob 下载没有「系统已写完整份」的回调，所以不能等写完再删。
+  // 明文暂存仍按保留时间留着，等系统读完；保存没能开始时不删库里那一份。
+  if (!sess.libraryRemoved && !sess.libraryRemoveStarted) {
     await removeTransferredLargeExport(sess, { keepPlain: true, userSave: true });
   }
   const urls = [...(sess.downloadUrls || [])];
@@ -1954,7 +1892,7 @@ link.remove();
     endExportStreamSession("done");
     setTimeout(() => {
       releaseDownloadUrls(urls);
-      // 超过 256MB、不到 4GiB 的明文在 OPFS。和点「确定」离开一样，等系统读完再删。不删库里的加密副本。
+      // 库内加密副本已在点击被接受时移除。这里只等系统读完再删 OPFS 上的明文暂存。
       if (dropStagedPlain && tempId) deleteExportPlain(tempId).catch(() => {});
     }, keepMs);
     await continueLargeExportBatch();
@@ -3070,7 +3008,7 @@ async function importFiles(fileList) {
     const names = large.map((f) => `${f.name}（${formatBytes(f.size)}）`).join("、");
     const ok = await confirmDialog(
       "文件较大",
-      `${names} 较大。导入期间请保持屏幕常亮并留在本应用，约需几分钟。导入需要大约同等大小的可用空间；从“照片”选取时系统可能还会先复制一份临时文件。`,
+      `${names} 较大。导入时请留在本应用，并保持屏幕常亮。`,
       { confirmLabel: "继续导入" }
     );
     if (!ok) return;
