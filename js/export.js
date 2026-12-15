@@ -541,6 +541,22 @@ export function isExportStreamTerminal(state) {
   return STREAM_TERMINAL.has(state);
 }
 
+/**
+ * 文件已经交给系统分享或系统保存后，再回到本页时不能停在没有「确定」的面板上。
+ * 终态仍用原来的完成面板。点确定只关面板，不在这里停下载或删明文。
+ */
+export function shouldOfferHandoffEscape({
+  shareActive = false,
+  downloadStarted = false,
+  userSaveRequested = false,
+  streamState = "",
+} = {}) {
+  if (shareActive) return true;
+  if (!(downloadStarted || userSaveRequested)) return false;
+  if (isExportStreamTerminal(streamState)) return false;
+  return true;
+}
+
 export function exportFailText(code) {
   return EXPORT_FAIL_TEXT[code] || "保存失败。库内原件未改动，请重试。";
 }

@@ -136,6 +136,7 @@ import {
   randomToken16,
   shouldShareExportFiles,
   shouldDeleteEncryptedCopyAfterHandoff,
+  shouldOfferHandoffEscape,
   exportDownloadCoversFile,
   takeExportRequest,
   exportSavePanelNote,
@@ -202,6 +203,7 @@ const state = {
   exportRateMeter: null,
   exportWakeLock: null,
   exportShareActive: false,
+  handoffDismissed: false,
   exportGen: 0,
   sheetDismiss: null,
   sheetPersist: false,
@@ -1878,8 +1880,9 @@ async function confirmLargeExportShare() {
       toast("系统没能开始保存。加密副本仍留在库里。");
       return;
     }
-    link.remove();
-    sess.userSaveRequested = true;
+link.remove();
+  sess.userSaveRequested = true;
+  state.handoffDismissed = false;
     const sid = sess.sid;
     applyExportStreamEvent({ type: "start", at: Date.now() });
     if (!state.exportStreamTimers) state.exportStreamTimers = { start: null, stall: null, hardCap: null };
@@ -1925,6 +1928,7 @@ async function confirmLargeExportShare() {
   }
   link.remove();
   sess.downloadStarted = true;
+  state.handoffDismissed = false;
   bumpActivity();
   // 下载链接已经点下去，系统分享或「文件」下载已经接手。只删当前这一条。
   // 明文暂存还要留着，等系统拷完；点保存之前的取消不会走到这里。
@@ -1961,11 +1965,72 @@ function closeLargePlainDownload() {
   continueLargeExportBatch();
 }
 
+/** 从系统分享或系统保存回到本页时，给出「确定」离开，不再停在没有确定的面板上。 */
+function handoffEscapeFlags(sess = state.exportStream) {
+  return {
+    shareActive: Boolean(state.exportShareActive && state.plainExport),
+    downloadStarted: Boolean(sess?.downloadStarted),
+    userSaveRequested: Boolean(sess?.userSaveRequested),
+    streamState: sess?.state || "",
+  };
+}
+
+function leaveHandoffScreen() {
+  // 只关面板并回到资料库。不拆下载框架，不结束服务线程会话，现在也不撤销明文地址。
+  // 超过 256MB 的下载仍由原来的结束消息在读完后清理。
+  // 32MB 到 256MB 的明文地址按原来的保留时间再撤销，点确定的这一下不撤。
+  state.handoffDismissed = true;
+  const sess = state.exportStream;
+  if (sess && !isExportStreamTerminal(sess.state)) {
+    sess.sheetHidden = true;
+    if (sess.downloadStarted && !sess.streamDownload) {
+      const urls = [...(sess.downloadUrls || [])];
+      const tempId = sess.tempPlainId;
+      const keepMs = largePlainKeepMs(sess.plainSize);
+      sess.tempPlainId = null;
+      sess.downloadUrls = [];
+      state.exportStream = null;
+      setTimeout(() => {
+        releaseDownloadUrls(urls);
+        if (tempId) deleteExportPlain(tempId).catch(() => {});
+      }, keepMs);
+    }
+  }
+  closeOverlay();
+  if (state.unlocked) showView("view-library");
+}
+
+function openHandoffEscapeSheet() {
+  if (state.handoffDismissed) return;
+  const wrap = document.createElement("div");
+  const lead = document.createElement("p");
+  lead.textContent = "点「确定」关闭本面板并回到资料库。";
+  wrap.append(lead);
+  openSheet({
+    title: "已交给系统",
+    body: wrap,
+    persist: false,
+    onDismiss: () => leaveHandoffScreen(),
+    actions: [
+      {
+        label: "确定",
+        className: "btn-primary",
+        onClick: () => leaveHandoffScreen(),
+      },
+    ],
+  });
+}
+
 /** 从系统预览/后台回到前台时，把完成态面板再亮出来，避免只能划掉后台。 */
 function restoreExportStreamSheetIfNeeded() {
+  if (!document.hidden && state.exportShareActive && state.plainExport && !state.handoffDismissed) {
+    openHandoffEscapeSheet();
+    return;
+  }
   const sess = state.exportStream;
-  if (!sess) return;
-  if (!isExportStreamTerminal(sess.state) && sess.state !== "stalled" && sess.state !== "ready") return;
+  if (!sess || state.handoffDismissed) return;
+  const escape = shouldOfferHandoffEscape(handoffEscapeFlags(sess));
+  if (!escape && !isExportStreamTerminal(sess.state) && sess.state !== "stalled" && sess.state !== "ready") return;
   sess.sheetHidden = false;
   renderExportStreamSheet();
 }
@@ -2012,7 +2077,15 @@ function renderExportStreamSheet() {
     barWrap.append(bar);
     wrap.append(barWrap);
   }
+  const escape = shouldOfferHandoffEscape(handoffEscapeFlags(sess));
   const actions = [];
+  if (escape) {
+    actions.push({
+      label: "确定",
+      className: "btn-primary",
+      onClick: () => leaveHandoffScreen(),
+    });
+  }
   if (sess.state === "ready") {
     actions.push({
       label: "保存到文件",
@@ -2020,13 +2093,13 @@ function renderExportStreamSheet() {
       keepOpen: true,
       onClick: () => confirmLargeExportShare(),
     });
-    if (sess.downloadStarted) {
+    if (sess.downloadStarted && !escape) {
       actions.push({
         label: "完成",
         className: "btn-ghost",
         onClick: () => closeLargePlainDownload(),
       });
-    } else {
+    } else if (!sess.downloadStarted) {
       actions.push({
         label: "取消",
         className: "btn-ghost",
@@ -2077,15 +2150,18 @@ function renderExportStreamSheet() {
   openSheet({
     title: view.title,
     body: wrap,
-    persist: !isExportStreamTerminal(sess.state) && sess.state !== "stalled",
+    persist: !escape && !isExportStreamTerminal(sess.state) && sess.state !== "stalled",
     // 完成态点遮罩可关掉面板回到资料库；删库已在分享成功后自动完成，遮罩不删库。
+    // 已经交给系统后再回到本页，点遮罩或「确定」都能离开，不再把人留在这个面板。
     onDismiss: isExportStreamTerminal(sess.state)
       ? () => {
           if (state.exportStream && state.exportStream.sid === sess.sid) {
             endExportStreamSession("dismiss");
           }
         }
-      : null,
+      : escape
+        ? () => leaveHandoffScreen()
+        : null,
     actions,
   });
 }
@@ -2483,6 +2559,7 @@ async function preflightLargeExport(item) {
 }
 
 async function startLargeExportStream(item) {
+  state.handoffDismissed = false;
   if (!item?.id || !state.unlocked || !state.dekKey) {
     toast("应用已锁定，未开始保存");
     return;
@@ -2691,6 +2768,7 @@ async function handoffPlainExport(gen) {
   }
   exp.sharing = true;
   state.exportShareActive = true;
+  state.handoffDismissed = false;
   beginBusy();
   let outcome = null;
   let failed = null;
