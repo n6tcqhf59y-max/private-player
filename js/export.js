@@ -543,7 +543,7 @@ export function isExportStreamTerminal(state) {
 
 /**
  * 文件已经交给系统分享或系统保存后，再回到本页时不能停在没有「确定」的面板上。
- * 终态仍用原来的完成面板。点确定只离开界面，不在这里删除库里的加密视频。
+ * 终态仍用原来的完成面板。点确定只关面板，不在这里停下载或删明文。
  */
 export function shouldOfferHandoffEscape({
   shareActive = false,

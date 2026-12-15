@@ -1976,20 +1976,25 @@ function handoffEscapeFlags(sess = state.exportStream) {
 }
 
 function leaveHandoffScreen() {
+  // 只关面板并回到资料库。不拆下载框架，不结束服务线程会话，现在也不撤销明文地址。
+  // 超过 256MB 的下载仍由原来的结束消息在读完后清理。
+  // 32MB 到 256MB 的明文地址按原来的保留时间再撤销，点确定的这一下不撤。
   state.handoffDismissed = true;
   const sess = state.exportStream;
-  const escape = shouldOfferHandoffEscape(handoffEscapeFlags(sess));
-  if (sess && escape && !state.exportShareActive) {
+  if (sess && !isExportStreamTerminal(sess.state)) {
+    sess.sheetHidden = true;
     if (sess.downloadStarted && !sess.streamDownload) {
-      closeLargePlainDownload();
-      if (state.unlocked) showView("view-library");
-      return;
+      const urls = [...(sess.downloadUrls || [])];
+      const tempId = sess.tempPlainId;
+      const keepMs = largePlainKeepMs(sess.plainSize);
+      sess.tempPlainId = null;
+      sess.downloadUrls = [];
+      state.exportStream = null;
+      setTimeout(() => {
+        releaseDownloadUrls(urls);
+        if (tempId) deleteExportPlain(tempId).catch(() => {});
+      }, keepMs);
     }
-    endExportStreamSession("done");
-    closeOverlay();
-    if (state.unlocked) showView("view-library");
-    void continueLargeExportBatch();
-    return;
   }
   closeOverlay();
   if (state.unlocked) showView("view-library");
