@@ -10,6 +10,8 @@
  * 本模块不访问网络，也不读取任何真实视频。
  */
 
+import { DECRYPT_BLOB_MAX_BYTES } from "./crypto.js";
+
 export const PLAIN_EXPORT_WARNING =
   "导出的是未加密原视频，不再受播放器密码或面容保护。";
 
@@ -64,6 +66,19 @@ export const EXPORT_FULL_PLAIN_MAX_BYTES = 2 ** 32 - 1;
 
 export function exportSkipsFullPlaintext(size) {
   return (Number(size) || 0) > EXPORT_FULL_PLAIN_MAX_BYTES;
+}
+
+/**
+ * 大文件交给系统的方式。按明文原始大小判断，不用资料库里的 size。
+ * memory-blob：不超过 256MB。整段解密后用顶层 a[download] 的 blob 链接，不带 target。
+ * opfs-blob：超过 256MB、不超过 4GiB-1。明文按块写入 OPFS 暂存，再用同样的 blob 链接，不用隐藏下载页。
+ * service-worker：超过 4GiB-1。仍走服务线程和隐藏框架，避免主屏幕里打开应用内地址换掉当前页。
+ */
+export function largeExportDelivery(size) {
+  const n = Number(size) || 0;
+  if (exportSkipsFullPlaintext(n)) return "service-worker";
+  if (n > DECRYPT_BLOB_MAX_BYTES) return "opfs-blob";
+  return "memory-blob";
 }
 
 /**
