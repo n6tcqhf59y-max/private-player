@@ -126,3 +126,18 @@ export function notePinFailure(fails) {
 export function notePinSuccess() {
   return { fails: 0, showRecovery: false };
 }
+
+/**
+ * 这次打开该走哪一步。
+ * - setup：还没有资料库。走两遍路径，再设找回问题。
+ * - unlock：已经有找回问题，说明路径是用户自己设的。继续用原来的路径，不改密钥包装。
+ * - adopt：没有找回问题，但本机留着能解开目录的数据密钥。这是程序自己生成、用户没见过的六位数字。
+ *   让用户另设一条路径，数据密钥和已有视频不动。
+ * - legacy：没有找回问题，也没有能用的数据密钥。仍显示六层文件夹；改版前的长口令走「用原来的口令」。
+ */
+export function decideLaunch({ hasVault, hasRecovery, deviceKeyReady }) {
+  if (!hasVault) return "setup";
+  if (hasRecovery) return "unlock";
+  if (deviceKeyReady) return "adopt";
+  return "legacy";
+}

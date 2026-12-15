@@ -76,6 +76,7 @@ import {
   countsAsPinAttempt,
   notePinFailure,
   notePinSuccess,
+  decideLaunch,
 } from "./pinflow.js";
 import {
   normalizeAnswer,
@@ -215,7 +216,7 @@ const state = {
   pendingPin: null,
   secretMode: null,
   gate: { mode: "unlock", digits: "", first: "", notice: null },
-  passwordLogin: false,
+  passwordLogin: true,
 };
 
 function beginBusy() {
@@ -506,46 +507,33 @@ async function loadCatalog() {
   }
 }
 
-async function rememberDeviceKey(dekBytes) {
-  if (!(dekBytes instanceof Uint8Array) || dekBytes.length !== DEK_BYTES) return;
-  const copy = new Uint8Array(dekBytes);
-  await kvSet(KEY_DEVICE_DEK, copy);
-}
-
-async function unlockFromDeviceKey() {
-  const dekBytes = asBytes(await kvGet(KEY_DEVICE_DEK));
-  if (!dekBytes || dekBytes.length !== DEK_BYTES || !state.vaultRecord) return false;
+async function forgetDeviceKey() {
   try {
-    state.dekBytes = dekBytes;
-    state.dekKey = await importDEK(dekBytes);
-  } catch {
     await kvDelete(KEY_DEVICE_DEK);
-    state.dekBytes = null;
-    state.dekKey = null;
-    return false;
+  } catch {
+    /* 没有留下的密钥也继续 */
   }
-  await afterUnlock();
-  return true;
 }
 
-async function provisionWithoutPassword() {
-  const bytes = new Uint8Array(6);
-  crypto.getRandomValues(bytes);
-  const pin = Array.from(bytes, (b) => String(b % 10)).join("");
-  const { record, dekBytes } = await createVaultRecord(pin, { pin: true });
-  await kvSet(KEY_VAULT, record);
-  await rememberDeviceKey(dekBytes);
-  state.vaultRecord = record;
-  state.recoveryRecord = null;
-  state.pinFails = 0;
-  state.recoveryGuard = clearRecoveryGuard();
-  await kvSet(KEY_PIN_FAILS, 0);
-  await kvSet(KEY_RECOVERY_GUARD, state.recoveryGuard);
-  state.dekBytes = dekBytes;
-  state.dekKey = await importDEK(dekBytes);
-  state.catalog = emptyCatalog();
-  await persistCatalog();
-  await afterUnlock();
+/** 只有这把密钥真能解开现有目录时，才用来改设路径。对不上就不当作可以绕过的钥匙。 */
+async function readDeviceKey() {
+  const dekBytes = asBytes(await kvGet(KEY_DEVICE_DEK));
+  if (!dekBytes || dekBytes.length !== DEK_BYTES || !state.vaultRecord) return null;
+  let dekKey;
+  try {
+    dekKey = await importDEK(dekBytes);
+  } catch {
+    return null;
+  }
+  const packed = asBytes(await kvGet(KEY_CATALOG));
+  if (!packed) return dekBytes;
+  try {
+    const catalog = await decryptJson(dekKey, packed);
+    if (!catalog || !Array.isArray(catalog.videos)) return null;
+  } catch {
+    return null;
+  }
+  return dekBytes;
 }
 
 async function afterUnlock() {
@@ -574,7 +562,6 @@ async function unlockWithPassword(password) {
   state.recoveryGuard = clearRecoveryGuard();
   await kvSet(KEY_PIN_FAILS, 0);
   await kvSet(KEY_RECOVERY_GUARD, state.recoveryGuard);
-  await rememberDeviceKey(dekBytes);
   await afterUnlock();
 }
 
@@ -596,11 +583,15 @@ function gateNoticeText() {
     case "reset-choose":
     case "change-choose":
       return "选一条新的六层路径。";
+    case "adopt-choose":
+      return "这条路径当时没有交给你。请走进六层，设一条以后打开 gitbb 的路径。已经放进来的文件会留下。";
     case "reset-confirm":
     case "change-confirm":
       return "再走一遍新路径。";
+    case "adopt-confirm":
+      return "再走一遍刚才的路径。文件不会重新加密。";
     default:
-      return state.passwordLogin ? "" : "再走一次原来的路径。通过之后，打开应用就不再询问。";
+      return "";
   }
 }
 
@@ -719,6 +710,11 @@ async function acceptNewPin(pin) {
     await finishPinReset(pin);
     return;
   }
+  if (mode === "adopt-confirm") {
+    state.pendingPin = pin;
+    showSecret("adopt");
+    return;
+  }
   if (mode === "change-confirm") {
     if (!state.recoveryRecord) {
       state.pendingPin = pin;
@@ -760,13 +756,20 @@ function showSecret(mode) {
   question.value = "";
   answer.value = "";
   answer2.value = "";
-  const defining = mode === "setup" || mode === "edit" || mode === "migrate";
+  const defining = mode === "setup" || mode === "edit" || mode === "migrate" || mode === "adopt";
   $("field-secret-question").hidden = !defining;
   $("field-secret-answer2").hidden = !defining;
   $("secret-lockout").hidden = true;
   $("btn-secret-submit").disabled = false;
   answer.disabled = false;
-  if (mode === "setup" || mode === "migrate") {
+  if (mode === "adopt") {
+    $("secret-title").textContent = "留一个问题";
+    $("secret-lead").textContent =
+      "这条路径以后用来打开 gitbb。已经放进来的文件会留下，不会重新加密。";
+    $("secret-hint").textContent =
+      "答案不会明文保存，长短随意。保存时会去掉首尾空格；如果去掉之后什么都不剩，就无法使用。";
+    $("btn-secret-submit").textContent = "完成";
+  } else if (mode === "setup" || mode === "migrate") {
     $("secret-title").textContent = "留一个问题";
     $("secret-lead").textContent = "忘记六层路径时，会用这个问题改一条新路径。答案不会明文保存。";
     $("secret-hint").textContent =
@@ -832,7 +835,33 @@ async function finishSetup(question, answer) {
   state.dekKey = await importDEK(dekBytes);
   state.catalog = emptyCatalog();
   await persistCatalog();
-  await rememberDeviceKey(dekBytes);
+  await afterUnlock();
+}
+
+/** 用留下的数据密钥改设路径。不重写视频，也不清空目录。 */
+async function finishAdopt(question, answer) {
+  const pin = state.pendingPin;
+  if (!pin || !state.dekBytes) throw new CryptoError("请先走完六层路径。", "BAD_PIN");
+  showProgress("正在整理", "文件不会重新加密", 0.4);
+  const record = await rewrapVault(state.dekBytes, pin, { pin: true });
+  const recovery = await createRecoveryRecord(question, answer, state.dekBytes);
+  const previous = state.vaultRecord;
+  await kvSet(KEY_VAULT, record);
+  try {
+    await kvSet(KEY_RECOVERY, recovery);
+  } catch (err) {
+    if (previous) await kvSet(KEY_VAULT, previous);
+    throw err;
+  }
+  await kvSet(KEY_PIN_FAILS, 0);
+  await kvSet(KEY_RECOVERY_GUARD, clearRecoveryGuard());
+  await forgetDeviceKey();
+  state.vaultRecord = record;
+  state.recoveryRecord = recovery;
+  state.pinFails = 0;
+  state.recoveryGuard = clearRecoveryGuard();
+  state.pendingPin = null;
+  hideProgress();
   await afterUnlock();
 }
 
@@ -972,6 +1001,18 @@ async function submitSecretForm(event) {
     await finishQuestionChange(question, answer);
     return;
   }
+  if (mode === "adopt") {
+    beginBusy();
+    try {
+      await finishAdopt(question, answer);
+    } catch (err) {
+      toast(err.message || "没能完成");
+    } finally {
+      hideProgress();
+      endBusy();
+    }
+    return;
+  }
   if (mode === "migrate") {
     await finishMigrate(question, answer);
   }
@@ -995,7 +1036,6 @@ async function submitRecoveryAnswer(raw) {
     state.dekKey = await importDEK(dekBytes);
     state.recoveryGuard = clearRecoveryGuard();
     await kvSet(KEY_RECOVERY_GUARD, state.recoveryGuard);
-    await rememberDeviceKey(dekBytes);
     hideProgress();
     $("secret-answer").value = "";
     if (!state.passwordLogin) {
@@ -1026,6 +1066,11 @@ function secretBack() {
   if (state.secretMode === "setup") {
     state.pendingPin = null;
     showGate("setup-choose");
+    return;
+  }
+  if (state.secretMode === "adopt") {
+    state.pendingPin = null;
+    showGate("adopt-choose");
     return;
   }
   if (state.secretMode === "edit" || state.secretMode === "migrate") {
@@ -3395,7 +3440,7 @@ async function handleBackupFile(file) {
       await kvSet(KEY_CATALOG, parsed.encCatalog);
       state.dekBytes = opened.dekBytes;
       state.dekKey = opened.dekKey;
-      await rememberDeviceKey(opened.dekBytes);
+      await forgetDeviceKey();
       hideProgress();
       await afterUnlock();
       toast(`已恢复 ${state.catalog.videos.length} 个文件`);
@@ -3837,7 +3882,7 @@ function bindEvents() {
       state.recoveryGuard = clearRecoveryGuard();
       await kvSet(KEY_PIN_FAILS, 0);
       await kvSet(KEY_RECOVERY_GUARD, state.recoveryGuard);
-      await rememberDeviceKey(dekBytes);
+      await forgetDeviceKey();
       await afterUnlock();
     } catch (err) {
       if (err?.name === "NotAllowedError") toast("已取消");
@@ -4263,25 +4308,29 @@ async function boot() {
   } catch {
     state.prfSupport = "no";
   }
-  if (!state.passwordLogin && state.vaultRecord && (await unlockFromDeviceKey())) {
-    void maybeShowAppUpdate();
-    return;
-  }
-  if (!state.passwordLogin && !state.vaultRecord) {
-    try {
-      await provisionWithoutPassword();
-    } catch (err) {
-      showGate("setup-choose");
-      toast(err?.message || "没能准备资料库");
-    }
-    void maybeShowAppUpdate();
-    return;
-  }
-  if (!state.vaultRecord) {
+  const deviceKey = await readDeviceKey();
+  const launch = decideLaunch({
+    hasVault: Boolean(state.vaultRecord),
+    hasRecovery: Boolean(state.recoveryRecord?.wrappedDEK && state.recoveryRecord?.question),
+    deviceKeyReady: Boolean(deviceKey),
+  });
+  if (launch === "adopt") {
+    state.dekBytes = new Uint8Array(deviceKey);
+    state.dekKey = await importDEK(state.dekBytes);
+    state.unlocked = false;
+    showGate("adopt-choose");
+  } else if (launch === "setup") {
+    await forgetDeviceKey();
     showGate("setup-choose");
-  } else if (state.pinFails >= PIN_FAILS_BEFORE_RECOVERY && state.recoveryRecord?.question) {
+  } else if (
+    launch === "unlock" &&
+    state.pinFails >= PIN_FAILS_BEFORE_RECOVERY &&
+    state.recoveryRecord?.question
+  ) {
+    await forgetDeviceKey();
     showSecret("recover");
   } else {
+    await forgetDeviceKey();
     showGate("unlock");
   }
   void maybeShowAppUpdate();

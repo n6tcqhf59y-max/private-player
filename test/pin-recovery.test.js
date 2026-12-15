@@ -21,6 +21,7 @@ import {
   notePinFailure,
   notePinSuccess,
   retreatGate,
+  decideLaunch,
 } from "../js/pinflow.js";
 import { nextShuffleQueue } from "../js/queue.js";
 import {
@@ -223,6 +224,44 @@ describe("找回问题", () => {
   });
 });
 
+describe("打开时怎么处理已有资料库", () => {
+  it("用户自己设过路径的库继续走原来的路径，没见过的随机路径才改设", () => {
+    assert.equal(decideLaunch({ hasVault: false, hasRecovery: false, deviceKeyReady: false }), "setup");
+    assert.equal(decideLaunch({ hasVault: true, hasRecovery: true, deviceKeyReady: true }), "unlock");
+    assert.equal(decideLaunch({ hasVault: true, hasRecovery: true, deviceKeyReady: false }), "unlock");
+    assert.equal(decideLaunch({ hasVault: true, hasRecovery: false, deviceKeyReady: true }), "adopt");
+    assert.equal(decideLaunch({ hasVault: true, hasRecovery: false, deviceKeyReady: false }), "legacy");
+  });
+
+  it("改设路径只重新包装密钥，原视频密文不变", async () => {
+    const plain = randomBytes(500);
+    const hiddenPin = "102938";
+    const { record, dekBytes } = await createVaultRecord(hiddenPin, { pin: true, ...FAST });
+    const hidden = await encryptChunked(await importDEK(dekBytes), plain, 128);
+    const before = new Uint8Array(hidden);
+    const next = await rewrapVault(dekBytes, "246801", { pin: true, ...FAST });
+    assert.equal(bytesEqual(hidden, before), true);
+    const opened = await unlockVault(next, "246801");
+    assert.equal(bytesEqual(opened, dekBytes), true);
+    assert.equal(bytesEqual(await decryptChunked(await importDEK(opened), hidden), plain), true);
+    await assert.rejects(() => unlockVault(next, hiddenPin));
+    assert.equal(bytesEqual(await unlockVault(record, hiddenPin), dekBytes), true);
+  });
+
+  it("打开时不再跳过六层路径，也不再自己生成用户没见过的路径", () => {
+    const app = readRoot("js/app.js");
+    const html = readRoot("index.html");
+    assert.match(app, /decideLaunch/);
+    assert.match(app, /finishAdopt/);
+    assert.match(app, /adopt-choose/);
+    assert.equal(app.includes("provisionWithoutPassword"), false);
+    assert.equal(app.includes("rememberDeviceKey"), false);
+    assert.equal(app.includes("passwordLogin: false"), false);
+    assert.equal(html.includes("不再询问路径"), false);
+    assert.match(readRoot("sw.js"), /gitbb-v36/);
+  });
+});
+
 describe("随机打开与界面伪装", () => {
   it("随机队列包含资料库里的全部文件且不重复", () => {
     const ids = ["a", "b", "c", "d"];
@@ -245,7 +284,7 @@ describe("随机打开与界面伪装", () => {
     for (const file of [html, manifest, app, readme]) {
       assert.equal(file.includes("私密播放器"), false);
     }
-    assert.match(sw, /gitbb-v35/);
+    assert.match(sw, /gitbb-v36/);
     assert.doesNotMatch(readRoot("js/recovery.js"), /MIN_ANSWER_LENGTH|MAX_ANSWER_LENGTH|答案太短|答案太长/);
     assert.doesNotMatch(html, /id="secret-answer"[\s\S]*?maxlength/);
     assert.doesNotMatch(html, /id="secret-answer2"[\s\S]*?maxlength/);

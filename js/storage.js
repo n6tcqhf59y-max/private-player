@@ -33,7 +33,10 @@ export const KEY_RECOVERY_GUARD = "recoveryGuard";
 export const KEY_JOBS = "jobs";
 /** 诊断环形缓冲（明文数字与状态，不含文件名）。 */
 export const KEY_DIAG = "diag";
-/** 本机记住的解密密钥。关闭密码登录后，打开应用不再询问路径。 */
+/**
+ * 2026-12-08 起曾把数据密钥留在本机，打开时不再询问路径。
+ * 只在「没有找回问题、但这把密钥能解开目录」时用来改设六层路径，成功后删除。
+ */
 export const KEY_DEVICE_DEK = "device-dek";
 export const MEMORY_FALLBACK_MAX_BYTES = 64 * 1024 * 1024;
 export const DIAG_MAX_EVENTS = 200;
