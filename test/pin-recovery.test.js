@@ -258,7 +258,7 @@ describe("打开时怎么处理已有资料库", () => {
     assert.equal(app.includes("rememberDeviceKey"), false);
     assert.equal(app.includes("passwordLogin: false"), false);
     assert.equal(html.includes("不再询问路径"), false);
-    assert.match(readRoot("sw.js"), /gitbb-v36/);
+    assert.match(readRoot("sw.js"), /gitbb-v37/);
   });
 });
 
@@ -284,7 +284,7 @@ describe("随机打开与界面伪装", () => {
     for (const file of [html, manifest, app, readme]) {
       assert.equal(file.includes("私密播放器"), false);
     }
-    assert.match(sw, /gitbb-v36/);
+    assert.match(sw, /gitbb-v37/);
     assert.doesNotMatch(readRoot("js/recovery.js"), /MIN_ANSWER_LENGTH|MAX_ANSWER_LENGTH|答案太短|答案太长/);
     assert.doesNotMatch(html, /id="secret-answer"[\s\S]*?maxlength/);
     assert.doesNotMatch(html, /id="secret-answer2"[\s\S]*?maxlength/);
