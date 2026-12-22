@@ -1,6 +1,6 @@
 /* 只缓存程序文件，绝不缓存用户文件。 */
 
-const CACHE = "gitbb-v41";
+const CACHE = "gitbb-v42";
 const ASSETS = [
   "./",
   "./index.html",
