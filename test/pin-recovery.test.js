@@ -109,6 +109,25 @@ describe("六层路径的设定和确认", () => {
   });
 });
 
+describe("走错六层后回到第一层", () => {
+  it("完整走错后不提示打不开，直接回到第一层重新走", () => {
+    const entered = walk("unlock", "000000");
+    assert.equal(entered.kind, "submit-unlock");
+    assert.equal(countsAsPinAttempt(entered.kind), true);
+
+    const app = readRoot("js/app.js");
+    const readme = readRoot("README.md");
+    const unlockFail = app.slice(app.indexOf("async function attemptUnlock"), app.indexOf("async function acceptNewPin"));
+    assert.equal(app.includes("打不开这个文件夹"), false);
+    assert.equal(app.includes('notice === "denied"'), false);
+    assert.equal(unlockFail.includes('notice = "denied"'), false);
+    assert.match(unlockFail, /state\.gate\.digits = ""/);
+    assert.match(unlockFail, /state\.gate\.notice = null/);
+    assert.equal(readme.includes("提示打不开"), false);
+    assert.match(readme, /回到第一层/);
+  });
+});
+
 describe("连续走错五次才出现找回问题", () => {
   it("前四次完整失败不出现问题，第五次才出现，走对一次就清零", () => {
     let fails = 0;
@@ -258,7 +277,7 @@ describe("打开时怎么处理已有资料库", () => {
     assert.equal(app.includes("rememberDeviceKey"), false);
     assert.equal(app.includes("passwordLogin: false"), false);
     assert.equal(html.includes("不再询问路径"), false);
-    assert.match(readRoot("sw.js"), /gitbb-v41/);
+    assert.match(readRoot("sw.js"), /gitbb-v42/);
   });
 });
 
@@ -284,7 +303,7 @@ describe("随机打开与界面伪装", () => {
     for (const file of [html, manifest, app, readme]) {
       assert.equal(file.includes("私密播放器"), false);
     }
-    assert.match(sw, /gitbb-v41/);
+    assert.match(sw, /gitbb-v42/);
     assert.doesNotMatch(readRoot("js/recovery.js"), /MIN_ANSWER_LENGTH|MAX_ANSWER_LENGTH|答案太短|答案太长/);
     assert.doesNotMatch(html, /id="secret-answer"[\s\S]*?maxlength/);
     assert.doesNotMatch(html, /id="secret-answer2"[\s\S]*?maxlength/);

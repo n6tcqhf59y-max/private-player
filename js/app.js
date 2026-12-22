@@ -574,7 +574,6 @@ function showGate(mode) {
 
 function gateNoticeText() {
   if (state.gate.notice === "mismatch") return "两次路径不一样，请重新选择。";
-  if (state.gate.notice === "denied") return "打不开这个文件夹。";
   if (state.gate.digits) return "";
   switch (state.gate.mode) {
     case "setup-choose":
@@ -687,7 +686,7 @@ async function attemptUnlock(pin) {
         showSecret("recover");
         return;
       }
-      state.gate.notice = "denied";
+      state.gate.notice = null;
       renderGate();
     } else {
       state.gate.notice = null;
